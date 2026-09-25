@@ -13,8 +13,8 @@ dataset's full image distribution.
 Example for the RB-Y1 configuration in this repository::
 
     python recommend_camera_exposure_gain.py \
-      --stats /home/nvidia/.cache/huggingface/lerobot/local/\
-rby1-table-bussing-v3/meta/stats.json
+      --stats /home/nvidia/rby1-lerobot/dataset/\
+datasets_table_bushing_v3_left_only/meta/stats.json
 
 Use --camera-key-map whenever camera labels differ from dataset feature names::
 

@@ -3,7 +3,7 @@ set -euo pipefail
 
 lerobot-robot-client \
   --backend=grpc \
-  --server_address=192.168.1.3:8080 \
+  --server_address=192.168.1.11:8080 \
   --robot.type=rby1 \
   --robot.address=192.168.1.201:50051 \
   --robot.model=auto \
@@ -20,7 +20,7 @@ lerobot-robot-client \
       "fps": 15,
       "width": 640,
       "height": 480,
-      "exposure": 6336,
+      "exposure": 18705,
       "gain": 16
     },
     "camera2": {
@@ -29,7 +29,7 @@ lerobot-robot-client \
       "fps": 15,
       "width": 640,
       "height": 480,
-      "exposure": 6336,
+      "exposure": 22279,
       "gain": 16
     },
     "camera3": {
@@ -38,30 +38,29 @@ lerobot-robot-client \
       "fps": 15,
       "width": 640,
       "height": 480,
-      "exposure": 6336,
+      "exposure": 18705,
       "gain": 16
     }
   }' \
   --policy_type=smolvla \
-  --pretrained_name_or_path=/home/cai/rby1-lerobot/cai-rby1-lerobot/outputs/smolVLA_left_bs32_ViT_VLM_expert/checkpoints/020000/pretrained_model \
+  --pretrained_name_or_path=/home/cai/rby1-lerobot/cai-rby1-lerobot/outputs/smolvla_rby1_fullft_colorjitter_20k/checkpoints/040000/pretrained_model \
   --policy_device=cuda \
   --client_device=cpu \
   --actions_per_chunk=50 \
   --chunk_size_threshold=0.5 \
   --aggregate_fn_name=cosine_ramp \
-  --task="Pick up the bowl and place it in the box." \
+  --trajectory_postprocess.enabled=true \
+  --trajectory_postprocess.limits_source=active_urdf \
+  --trajectory_postprocess.active_model=a \
+  --trajectory_postprocess.urdf_version=1.2 \
+  --trajectory_postprocess.profile=strong \
+  --task="Pick up the cup and place it in the box." \
   --fps=15 \
   --image_resize_scale=1.0 \
   --jpeg_compression=true \
-  --save_camera_images=true \
-  --camera_image_save_every_n=1 \
   --robot.use_impedance=true \
-  --robot.impedance_damping_ratio=1.0 \
-  --save_camera_images=true \
-  --camera_image_log_dir=logs/camera_capture \
-  --camera_image_save_every_n=1 \
-  --robot.use_impedance=true \
-  --robot.impedance_damping_ratio=1.0
+  --robot.impedance_damping_ratio=1.1 \
+  --robot.impedance_stiffness='[400,400,400,400,400,400,120,120,120,120,120,120,120,120,120,120,120,120,120,120]'
 
 # --- Language task settings ---
 # Pick up the bowl and place it in the box.
