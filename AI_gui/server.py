@@ -690,6 +690,7 @@ class WebApplication:
             "model": self.config.get("displayed_model", "Configured in shell script"),
             "script": resolve_script(self.config).name,
             "version": self.config.get("web_version", "ai-v3"),
+            "gui_mode": os.environ.get("RBY1_GUI_MODE", "voice"),
             "languages": list(self.languages),
             "voice": self.config.get("voice", {}),
             # Speech recognition runs beside the microphone, not here; the
@@ -894,7 +895,8 @@ def main() -> int:
             print(f"  - {error}", file=sys.stderr)
         return 1
     if args.check:
-        print("AI Voice GUI V3 check passed")
+        gui_label = "Button GUI V3" if os.environ.get("RBY1_GUI_MODE") == "manual" else "AI Voice GUI V3"
+        print(f"{gui_label} check passed")
         print(f"Robot client: {resolve_script(config)}")
         for camera in config["cameras"]:
             print(f"{camera['title']}: {camera['serial']}")
@@ -904,10 +906,11 @@ def main() -> int:
     port = args.port or int(config["port"])
     app = WebApplication(config)
     server = RBY1HTTPServer((host, port), app)
-    app.log.add("RB-Y1 AI Voice GUI V3 server started.")
+    gui_mode = os.environ.get("RBY1_GUI_MODE", "voice")
+    app.log.add(f"RB-Y1 {'Button' if gui_mode == 'manual' else 'AI Voice'} GUI V3 server started.")
     app.cameras.start_all()
 
-    print("RB-Y1 AI Voice GUI V3 is running.")
+    print(f"RB-Y1 {'Button' if gui_mode == 'manual' else 'AI Voice'} GUI V3 is running.")
     for address in local_addresses(port):
         print(f"  {address}")
     print(f"  Remote browser: http://<JETSON-IP>:{port}")

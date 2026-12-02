@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -174,6 +175,9 @@ def install_relay_patch() -> None:
                 self.logger.warning(f"AI pause could not build complete hold action; missing: {missing}")
                 return
             self.robot.send_action(hold_action)
+            if getattr(self, "_trajectory", None) is not None:
+                self._trajectory_target = None
+                self.reset_trajectory(hold_action)
             self.logger.info("AI policy paused; current robot pose is being held.")
         except Exception as exc:
             self.logger.error(f"AI pause hold command failed: {exc}")
@@ -215,14 +219,130 @@ def install_relay_patch() -> None:
             return
         original_aggregate(self, incoming_actions, aggregate_fn, *args, **kwargs)
 
+    # v1.1 added a refill reservation to the observation path:
+    # _ready_to_send_observation() sets _refill_in_flight, and only
+    # control_loop_observation(..., force_refill=True) ever clears or confirms
+    # it. Omitting the argument strands the flag as True, no further
+    # observations are sent, the action queue drains and the robot stops after
+    # the first chunk. Detect the parameter so this shim works on versions
+    # that predate it too.
+    _observation_takes_force_refill = "force_refill" in inspect.signature(
+        client_module.RobotClient.control_loop_observation
+    ).parameters
+
+    def send_observation_for(self: Any, task: str, verbose: bool) -> Any:
+        if self.uses_grpc_backend:
+            if _observation_takes_force_refill:
+                return self.control_loop_observation(task, verbose, force_refill=True)
+            return self.control_loop_observation(task, verbose)
+        if self.uses_remote_zmq_backend:
+            return self.control_loop_remote_observation(task, verbose)
+        raise ValueError(f"Unsupported backend: {self.backend}")
+
+    def patched_high_rate_control_loop(
+        self: Any,
+        task: str,
+        verbose: bool,
+        control: VoicePolicyControl | None,
+    ) -> tuple[Any, Any]:
+        """Run trajectory smoothing while keeping AI voice control active."""
+        if self.uses_grpc_backend or self.uses_remote_zmq_backend:
+            self.start_barrier.wait()
+
+        self.logger.info("High-rate trajectory control loop starting with AI voice control")
+        state_lock = threading.Lock()
+        voice_state = {"task": task, "paused": False}
+
+        def refresh_voice_control() -> None:
+            if control is None:
+                return
+            event, paused, current_task = control.refresh()
+            with state_lock:
+                voice_state["task"] = current_task
+                voice_state["paused"] = paused
+
+            if event in {"pause", "initial_pause"}:
+                clear_actions(self, advance_timestep=True)
+                hold_current_pose(self)
+            elif event in {"resume", "task"}:
+                clear_actions(self, advance_timestep=True)
+                # Do not keep interpolating toward the previous policy target
+                # while waiting for the first chunk of the new task.
+                self._trajectory_target = None
+                self.reset_trajectory()
+                self.logger.info(f"AI policy resumed with task: {current_task}")
+            if event in {"resume", "task", "initial_run"}:
+                control.enable_actions()
+
+        # Initialize accepting_actions before the first observation can produce
+        # a chunk. Without this, the aggregate hook discards every chunk and the
+        # policy server repeatedly receives observation #0.
+        refresh_voice_control()
+
+        def policy_observation_loop() -> None:
+            period = self.config.environment_dt
+            next_tick = time.monotonic()
+            while self.running:
+                with state_lock:
+                    paused = bool(voice_state["paused"])
+                    current_task = str(voice_state["task"])
+                if not paused and self._ready_to_send_observation():
+                    send_observation_for(self, current_task, verbose)
+                next_tick += period
+                delay = next_tick - time.monotonic()
+                if delay <= 0:
+                    next_tick = time.monotonic() + period
+                    delay = period
+                self.shutdown_event.wait(delay)
+
+        observation_thread = threading.Thread(
+            target=policy_observation_loop,
+            name="ai-voice-policy-observation-loop",
+            daemon=True,
+        )
+        observation_thread.start()
+
+        period = 1.0 / self.config.trajectory_postprocess.control_rate_hz
+        voice_poll_period = self.config.environment_dt
+        next_tick = time.monotonic()
+        next_voice_poll = next_tick + voice_poll_period
+        performed_action = None
+        try:
+            while self.running:
+                now = time.monotonic()
+                if now >= next_voice_poll:
+                    refresh_voice_control()
+                    next_voice_poll = now + voice_poll_period
+
+                with state_lock:
+                    paused = bool(voice_state["paused"])
+                if not paused:
+                    performed_action = (
+                        self.control_loop_trajectory_action(now) or performed_action
+                    )
+
+                next_tick += period
+                delay = next_tick - time.monotonic()
+                if delay <= 0:
+                    next_tick = time.monotonic() + period
+                    delay = period
+                self.shutdown_event.wait(delay)
+        finally:
+            observation_thread.join(timeout=1.0)
+        return None, performed_action
+
     def patched_control_loop(self: Any, task: str, verbose: bool = False) -> tuple[Any, Any]:
+        control = getattr(self, "_rby1_ai_voice_control", None)
+        if getattr(self.config, "trajectory_postprocess", None) is not None and \
+                self.config.trajectory_postprocess.enabled:
+            return patched_high_rate_control_loop(self, task, verbose, control)
+
         if self.uses_grpc_backend or self.uses_remote_zmq_backend:
             self.start_barrier.wait()
 
         self.logger.info("Control loop thread starting")
         performed_action = None
         captured_observation = None
-        control = getattr(self, "_rby1_ai_voice_control", None)
         current_task = task
 
         while self.running:
@@ -248,12 +368,7 @@ def install_relay_patch() -> None:
                 performed_action = self.control_loop_action(verbose)
 
             if self._ready_to_send_observation():
-                if self.uses_grpc_backend:
-                    captured_observation = self.control_loop_observation(current_task, verbose)
-                elif self.uses_remote_zmq_backend:
-                    captured_observation = self.control_loop_remote_observation(current_task, verbose)
-                else:
-                    raise ValueError(f"Unsupported backend: {self.backend}")
+                captured_observation = send_observation_for(self, current_task, verbose)
 
             self.logger.debug(f"Control loop (ms): {(time.perf_counter() - loop_started) * 1000:.2f}")
             time.sleep(max(0, self.config.environment_dt - (time.perf_counter() - loop_started)))

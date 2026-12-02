@@ -192,6 +192,16 @@ class Rby1Config(RobotConfig):
     # when the robot is already in a safe position).
     move_to_ready_on_connect: bool = True
 
+    # Optional override of the ready pose used by connect() (2026-11-11).
+    # ready_body_deg: 20 values in degrees [torso_0..5 | right_arm_0..6 | left_arm_0..6];
+    # ready_head_deg: [head_0, head_1] in degrees. None keeps the version-specific
+    # ready pose above. ready_min_time is the duration (s) of the move to it.
+    # The move is a straight joint-space interpolation from the current pose:
+    # only use a far-away target from a start pose whose path has been checked.
+    ready_body_deg: List[float] | None = None
+    ready_head_deg: List[float] | None = None
+    ready_min_time: float = 5.0
+
     # ── Startup ramp ───────────────────────────────────────────────────
     # At the beginning of a teleop session the follower robot needs to
     # smoothly converge to the leader's current pose.  A large
@@ -327,6 +337,12 @@ class Rby1Config(RobotConfig):
         self._check_len("null_right_arm_deg", self.null_right_arm_deg, ARM_DOF)
         self._check_len("null_left_arm_deg", self.null_left_arm_deg, ARM_DOF)
         self._check_len("nullspace_weight", self.nullspace_weight, ARM_DOF)
+        if self.ready_body_deg is not None:
+            self._check_len("ready_body_deg", self.ready_body_deg, body_dof)
+        if self.ready_head_deg is not None:
+            self._check_len("ready_head_deg", self.ready_head_deg, 2)
+        if self.ready_min_time <= 0:
+            raise ValueError(f"Rby1Config.ready_min_time must be > 0, got {self.ready_min_time}.")
 
     @staticmethod
     def _check_len(name: str, value: List[float], expected: int) -> None:

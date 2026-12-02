@@ -94,6 +94,23 @@ h1 { margin: 0; font-size: clamp(24px, 3vw, 38px); letter-spacing: -.03em; }
 .status-value { color: #7f91aa; }
 .status-value.active { color: #6ee7c1; border-color: rgba(52, 211, 153, .35); }
 .voice-note { margin: 0; color: #5f728d; font-size: 11px; line-height: 1.55; }
+.manual-console { display: none; }
+.manual-only { display: none; }
+body.manual-mode .control-panel { grid-template-columns: 1fr; }
+body.manual-mode .voice-console, body.manual-mode .system-panel { display: none; }
+body.manual-mode .lang-chip { display: none; }
+body.manual-mode .manual-console { display: grid; grid-template-columns: 1fr 1.2fr .8fr; align-items: center; gap: 22px; padding: 20px; }
+body.manual-mode .manual-only { display: inline-block; }
+.manual-console h2 { margin: 5px 0 8px; font-size: 22px; }
+.manual-console p { margin: 0; color: #7f91aa; font-size: 12px; line-height: 1.55; }
+.manual-task-buttons { display: grid; grid-template-columns: repeat(2, minmax(120px, 1fr)); gap: 12px; }
+.manual-task-button { min-height: 74px; border: 1px solid #2b4665; border-radius: 10px; background: #101f33; color: #a9bdd5; cursor: pointer; font-weight: 800; letter-spacing: .05em; }
+.manual-task-button:hover:not(:disabled) { border-color: #43b6ef; background: #15304a; }
+.manual-task-button.selected { border-color: #38bdf8; color: #e9fbff; box-shadow: 0 0 18px rgba(56, 189, 248, .18); }
+.manual-task-button:disabled { opacity: .45; cursor: not-allowed; }
+.manual-selected { display: grid; gap: 6px; padding: 14px; border: 1px solid #243750; border-radius: 9px; background: rgba(7, 16, 29, .62); }
+#manualSelectedTask { color: #79dcff; font-size: 20px; }
+#manualTaskInstruction { color: #a8b8cc; font-size: 11px; line-height: 1.45; }
 
 @keyframes orbit { to { transform: translate(-50%, -50%) rotate(360deg); } }
 @keyframes orbit-reverse { to { transform: translate(-50%, -50%) rotate(-360deg); } }
@@ -110,6 +127,7 @@ h1 { margin: 0; font-size: clamp(24px, 3vw, 38px); letter-spacing: -.03em; }
 .button:disabled { opacity: .42; cursor: not-allowed; }
 .button.primary { background: #2467df; }
 .button.secondary { background: #2a394f; }
+.button.warning { background: #b66a12; }
 .button.danger { background: #a72b3d; }
 
 .log-panel { margin-top: 14px; border-radius: 14px; padding: 16px 18px 18px; }
@@ -125,6 +143,7 @@ h1 { margin: 0; font-size: clamp(24px, 3vw, 38px); letter-spacing: -.03em; }
   .voice-console { grid-template-columns: 1fr 210px; }
   .voice-detail { grid-column: 1 / -1; grid-template-columns: 1fr 2fr; }
   .system-panel { border-top: 1px solid #21334b; border-left: 0; }
+  body.manual-mode .manual-console { grid-template-columns: 1fr; }
   .actions { grid-column: 1; flex-direction: column; }
   .action-right { display: grid; grid-template-columns: 1fr 1fr; }
   .button.secondary { width: 100%; }

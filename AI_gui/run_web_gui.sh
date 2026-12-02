@@ -8,4 +8,5 @@ if [[ "${CONDA_DEFAULT_ENV:-}" != "lerobot" ]]; then
   exit 1
 fi
 
+export RBY1_GUI_MODE=manual
 exec python "${SCRIPT_DIR}/server.py" "$@"

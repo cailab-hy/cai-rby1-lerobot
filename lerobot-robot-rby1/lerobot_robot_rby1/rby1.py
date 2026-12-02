@@ -283,6 +283,14 @@ class Rby1(Robot):
             self._ready_left,
             self._ready_head,
         ) = ready_pose_for_version(self._resolved_version)
+        # Optional ready pose override from the config (degrees).
+        if self._config.ready_body_deg is not None:
+            self._ready_body = np.deg2rad(np.asarray(self._config.ready_body_deg, dtype=np.float64))
+            self._ready_right = self._ready_body[_RIGHT_ARM_BODY_SLICE].copy()
+            self._ready_left = self._ready_body[_LEFT_ARM_BODY_SLICE].copy()
+            logger.info(f"Ready pose override (deg): {list(self._config.ready_body_deg)}")
+        if self._config.ready_head_deg is not None:
+            self._ready_head = np.deg2rad(np.asarray(self._config.ready_head_deg, dtype=np.float64))
         logger.info(
             f"Using RB-Y1 model='{self._resolved_model}' "
             f"version='{self._resolved_version}'."
@@ -372,7 +380,7 @@ class Rby1(Robot):
 
         # 8. Move to the ready pose before inference begins.
         if self._config.move_to_ready_on_connect:
-            self.move_to_ready_pose()
+            self.move_to_ready_pose(minimum_time=self._config.ready_min_time)
 
     def disconnect(self) -> None:
         if not self.is_connected:
@@ -686,9 +694,32 @@ class Rby1(Robot):
             cbc.set_mobility_command(
                 cb.build_mobility_command(rby, linear, angular, minimum_time)
             )
-        self._stream.send_command(
-            rby.RobotCommandBuilder().set_command(cbc)
-        )
+        self._stream_send(rby.RobotCommandBuilder().set_command(cbc))
+
+    def _stream_send(self, command_builder: Any) -> None:
+        """Send on the priority-1 command stream, re-opening it if the
+        controller has expired it.
+
+        The RB-Y1 controller closes a command stream that sat idle (for
+        example after a long AI-pause hold); the next ``send_command`` then
+        raises ``RuntimeError("This command stream is expired")`` and the
+        client used to die on resume. Re-create the stream once and resend.
+        The EE reference is reset so the next Cartesian command re-anchors
+        to the robot's actual state.
+        """
+        if self._stream is None:
+            logger.warning("Command stream missing; opening a new one.")
+            self._stream = self._robot.create_command_stream(priority=1)
+            self._last_ee_targets = None
+        try:
+            self._stream.send_command(command_builder)
+        except RuntimeError as exc:
+            if "expired" not in str(exc).lower():
+                raise
+            logger.warning(f"Command stream expired ({exc}); re-opening it and resending once.")
+            self._stream = self._robot.create_command_stream(priority=1)
+            self._last_ee_targets = None
+            self._stream.send_command(command_builder)
 
     def _send_ee_action(self, rby: Any, action: dict[str, Any]) -> None:
         """Execute an end-effector pose action (``action_mode="ee"``).
@@ -729,9 +760,7 @@ class Rby1(Robot):
                     rby, linear, angular, cfg.ee_dt * cfg.min_time_factor_wb
                 )
             )
-        self._stream.send_command(
-            rby.RobotCommandBuilder().set_command(cbc)
-        )
+        self._stream_send(rby.RobotCommandBuilder().set_command(cbc))
         self._last_ee_targets = targets
 
     def _detect_ee_reset(self, targets: cb.CartesianTargets) -> cb.ResetFlags:

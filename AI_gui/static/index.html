@@ -48,6 +48,19 @@
       </section>
 
       <section class="control-panel">
+        <div id="manualConsole" class="manual-console">
+          <div>
+            <p class="voice-kicker" data-i18n="manual.kicker">BUTTON POLICY CONTROL</p>
+            <h2 data-i18n="manual.title">실행할 작업을 선택하세요</h2>
+            <p data-i18n="manual.hint">실행 중 작업을 누르면 안전하게 일시정지한 뒤 새 작업으로 전환합니다.</p>
+          </div>
+          <div id="manualTaskButtons" class="manual-task-buttons"></div>
+          <div class="manual-selected">
+            <span class="detail-label">SELECTED TASK</span>
+            <strong id="manualSelectedTask">BOWL</strong>
+            <span id="manualTaskInstruction">Loading…</span>
+          </div>
+        </div>
         <div class="voice-console">
           <div class="voice-copy">
             <p class="voice-kicker">VOICE COMMAND</p>
@@ -110,6 +123,7 @@
           <button id="reconnectButton" class="button secondary" data-i18n="ui.reconnect">↻ 카메라 다시 연결</button>
           <div class="action-right">
             <button id="startButton" class="button primary" data-i18n="ui.manualRun">▶ 선택 작업 수동 실행</button>
+            <button id="pauseButton" class="button warning manual-only" data-i18n="ui.pauseClient" disabled>Ⅱ 일시정지</button>
             <button id="stopButton" class="button danger" data-i18n="ui.stopClient" disabled>■ 클라이언트 정지</button>
           </div>
         </div>

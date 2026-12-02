@@ -4,6 +4,7 @@ const taskValue = document.querySelector("#taskValue");
 const selectedTaskLabel = document.querySelector("#selectedTaskLabel");
 const modelValue = document.querySelector("#modelValue");
 const startButton = document.querySelector("#startButton");
+const pauseButton = document.querySelector("#pauseButton");
 const stopButton = document.querySelector("#stopButton");
 const reconnectButton = document.querySelector("#reconnectButton");
 const logOutput = document.querySelector("#logOutput");
@@ -14,6 +15,9 @@ const voiceTranscript = document.querySelector("#voiceTranscript");
 const microphoneStatus = document.querySelector("#microphoneStatus");
 const sttStatus = document.querySelector("#sttStatus");
 const langChip = document.querySelector("#langChip");
+const manualTaskButtons = document.querySelector("#manualTaskButtons");
+const manualSelectedTask = document.querySelector("#manualSelectedTask");
+const manualTaskInstruction = document.querySelector("#manualTaskInstruction");
 
 // Whisper reports which language each utterance was spoken in, and every
 // operator-facing string is looked up by key so the console can answer a
@@ -93,7 +97,13 @@ const MESSAGES = {
     "ui.note": "“멈춰”는 연결을 유지한 일시정지, “종료해줘”는 로봇 클라이언트 완전 종료입니다.",
     "ui.reconnect": "↻ 카메라 다시 연결",
     "ui.manualRun": "▶ 선택 작업 수동 실행",
+    "ui.pauseClient": "Ⅱ 일시정지",
+    "ui.resumeClient": "▶ 재개",
     "ui.stopClient": "■ 클라이언트 정지",
+    "manual.kicker": "BUTTON POLICY CONTROL",
+    "manual.title": "실행할 작업을 선택하세요",
+    "manual.hint": "실행 중 작업을 누르면 안전하게 일시정지한 뒤 새 작업으로 전환합니다.",
+    "manual.switchConfirm": "실행 중인 작업을 일시정지하고 {label} 작업으로 전환할까요?",
     "ui.confirm": "{task}선택한 정책을 수동 실행합니다.\n추론 서버와 로봇 주변 안전을 확인했습니까?",
     "ui.serverError": "서버 연결 오류: {error}",
   },
@@ -171,7 +181,13 @@ const MESSAGES = {
       "“Stop” pauses while staying connected; “terminate” shuts the robot client down completely.",
     "ui.reconnect": "↻ Reconnect cameras",
     "ui.manualRun": "▶ Run selected task manually",
+    "ui.pauseClient": "Ⅱ Pause",
+    "ui.resumeClient": "▶ Resume",
     "ui.stopClient": "■ Stop client",
+    "manual.kicker": "BUTTON POLICY CONTROL",
+    "manual.title": "Select a task to run",
+    "manual.hint": "Selecting another task pauses safely before switching policies.",
+    "manual.switchConfirm": "Pause the current task and switch to {label}?",
     "ui.confirm":
       "{task}This runs the selected policy manually.\nHave you checked the inference server and the area around the robot?",
     "ui.serverError": "Server connection error: {error}",
@@ -228,6 +244,7 @@ const POLICY_LOADING_NOTICE_DELAY_MS = 10000;
 const SPEECH_TAIL_GUARD_MS = 300;
 
 let currentLang = "ko";
+let guiMode = "voice";
 let langMode = "auto";
 let availableLanguages = ["ko", "en"];
 let sttEndpoint = "http://localhost:8002";
@@ -385,6 +402,29 @@ function selectedTask(status = latestStatus) {
   return status?.tasks?.find((task) => task.id === status.selected_task_id) || null;
 }
 
+function renderManualControls(status) {
+  const manual = status.gui_mode === "manual";
+  guiMode = manual ? "manual" : "voice";
+  document.body.classList.toggle("manual-mode", manual);
+  if (!manual) return;
+
+  const selected = selectedTask(status);
+  manualSelectedTask.textContent = selected?.label || "—";
+  manualTaskInstruction.textContent = selected?.instruction || "—";
+  manualTaskButtons.replaceChildren();
+  const transitionBusy = ["starting", "stopping"].includes(status.client.state) || requestBusy;
+  for (const task of status.tasks || []) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "manual-task-button";
+    button.classList.toggle("selected", task.id === status.selected_task_id);
+    button.textContent = `${task.number}. ${task.label}`;
+    button.disabled = transitionBusy;
+    button.addEventListener("click", () => switchManualTask(task).catch(() => {}));
+    manualTaskButtons.appendChild(button);
+  }
+}
+
 function updateCamera(camera) {
   const card = document.querySelector(`[data-camera="${camera.key}"]`);
   if (!card) return;
@@ -436,6 +476,7 @@ async function refreshStatus() {
       vadSettings = { ...DEFAULT_VAD, ...status.voice.vad };
     }
     if (status.stt_endpoint) sttEndpoint = status.stt_endpoint.replace(/\/+$/, "");
+    renderManualControls(status);
 
     const active = clientIsActive(status);
     const connected = status.cameras.filter((camera) => camera.state === "connected").length;
@@ -449,6 +490,10 @@ async function refreshStatus() {
     clientSummary.classList.toggle("busy", active);
     modelValue.textContent = status.model;
     startButton.disabled = clientIsExecuting(status) || requestBusy || commandInFlight;
+    pauseButton.disabled = !["running", "paused"].includes(status.client.state) || requestBusy;
+    pauseButton.textContent = status.client.state === "paused"
+      ? t("ui.resumeClient")
+      : t("ui.pauseClient");
     stopButton.disabled = !active || status.client.state === "stopping" || requestBusy;
     reconnectButton.disabled = active || requestBusy;
     apiMessage.textContent = "";
@@ -516,6 +561,26 @@ async function pausePolicyClient() {
 
 async function stopPolicyClient() {
   return post("/api/client/stop");
+}
+
+async function switchManualTask(task) {
+  const state = latestStatus?.client?.state || "stopped";
+  const activeTaskId = latestStatus?.client?.active_task_id;
+  if (state === "running") {
+    if (activeTaskId === task.id) return;
+    if (!window.confirm(t("manual.switchConfirm", { label: task.label }))) return;
+    await pausePolicyClient();
+    await selectPolicyTask(task);
+    await startSelectedPolicy();
+    return;
+  }
+  if (state === "paused") {
+    await selectPolicyTask(task);
+    await startSelectedPolicy();
+    return;
+  }
+  if (["starting", "stopping"].includes(state)) return;
+  await selectPolicyTask(task);
 }
 
 /* ------------------------------------------------------------------ TTS --- */
@@ -1032,6 +1097,10 @@ startButton.addEventListener("click", () => {
   const task = selectedTask();
   const taskText = task ? `${task.number}. ${task.label}\n${task.instruction}\n\n` : "";
   if (window.confirm(t("ui.confirm", { task: taskText }))) startSelectedPolicy().catch(() => {});
+});
+pauseButton.addEventListener("click", () => {
+  const operation = clientIsPaused() ? startSelectedPolicy() : pausePolicyClient();
+  operation.catch(() => {});
 });
 stopButton.addEventListener("click", () => stopPolicyClient().catch(() => {}));
 reconnectButton.addEventListener("click", () => post("/api/cameras/restart").catch(() => {}));

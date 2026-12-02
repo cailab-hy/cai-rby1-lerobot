@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # Override these when using a different robot or a slower trajectory:
 #   RBY1_ADDRESS=192.168.30.1:50051 READY_POSE_DURATION=8 ./rby1_ready_pose.sh
-ADDRESS="${RBY1_ADDRESS:-192.168.1.201:50051}"
+ADDRESS="${RBY1_ADDRESS:-192.168.30.1:50051}"
 MODEL="${RBY1_MODEL:-auto}"
 VERSION="${RBY1_VERSION:-auto}"
 MINIMUM_TIME="${READY_POSE_DURATION:-5.0}"
