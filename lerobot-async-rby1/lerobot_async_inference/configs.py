@@ -227,6 +227,25 @@ class RobotClientConfig:
     policy_type: str = field(default="act", metadata={"help": "Type of policy to use"})
     pretrained_name_or_path: str = field(default="dummy", metadata={"help": "Pretrained model name or path"})
 
+    # Optional mapping between the policy's state/action vectors and the robot's
+    # features, for checkpoints whose vector layout differs from the robot's
+    # (e.g. a 17-D towel policy: both arms, grippers and torso_5, while the robot
+    # with use_torso=true exposes 22 joints). JSON file with "state_names",
+    # "action_names" (policy order, robot feature names such as "torso_5.pos")
+    # and "fixed_actions" ({robot action feature: value}) for robot joints the
+    # policy does not command; they are held at that value. Empty = the robot's
+    # own feature order (default behaviour).
+    policy_feature_map: str = field(
+        default="",
+        metadata={"help": "JSON mapping of policy state/action vectors to robot features"},
+    )
+    # Before the first command, every fixed_actions joint must already be within
+    # this many degrees of its fixed value (otherwise the client refuses to start).
+    fixed_action_tolerance_deg: float = field(
+        default=3.0,
+        metadata={"help": "Max start deviation (deg) of joints held by policy_feature_map.fixed_actions"},
+    )
+
 
     # Task instruction for the robot to execute (e.g., 'fold my tshirt')
     task: str = field(default="", metadata={"help": "Task instruction for the robot to execute"})

@@ -140,6 +140,26 @@ server option is needed:
 rby1-policy-server --host=0.0.0.0 --port=8080 --fps=15
 ```
 
+### Policies with a different state/action layout (`--policy_feature_map`)
+
+Some checkpoints use a vector layout that differs from the robot's own feature
+order. Example: the towel SmolVLA (`rby1_smolVLA_towl_261201`) is 17-D, with
+both arms, both grippers and `torso_5`. The robot with `use_torso=true`
+exposes 22 joints, torso first. `--policy_feature_map=<json>` names each policy
+entry with a robot feature and holds the joints the policy does not command at
+`fixed_actions`:
+
+```bash
+lerobot-robot-client ... --robot.use_torso=true \
+  --policy_feature_map=policy_maps/towel_smolvla_17d.json
+```
+
+The client refuses to start, before sending any command, when:
+- a mapped feature is missing on the robot (e.g. `use_torso=false`);
+- the ready pose disagrees with `fixed_actions`;
+- after connect, a held joint is more than `--fixed_action_tolerance_deg`
+  (default 3) away from its fixed value.
+
 ### Client camera-image capture
 
 The client can asynchronously save the exact camera images sent with inference

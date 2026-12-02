@@ -62,6 +62,7 @@ rby1-robot-client \
 
 import json
 import logging
+import math
 import pickle  # nosec
 import threading
 import time
@@ -91,6 +92,7 @@ from lerobot.robots import (  # noqa: F401
 )
 from .transport import services_pb2, services_pb2_grpc
 from lerobot.transport.utils import grpc_channel_options, send_bytes_in_chunks
+from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.import_utils import register_third_party_plugins
 
 register_third_party_plugins()
@@ -128,6 +130,7 @@ from .helpers import (
 )
 from .image_transport import JPEG_QUALITY, encode_observation_images
 from .trajectory import GripperPostprocessor, JerkLimitedTrajectory
+from .feature_map import PolicyFeatureMap
 from .urdf_limits import (
     build_operational_profile,
     load_active_urdf_limits,
@@ -245,7 +248,27 @@ class RobotClient:
                     "trajectory_postprocess cannot be enabled without explicit limits for every "
                     f"arm action; missing={incomplete or 'arm joint-mode features'}"
                 )
+        self._feature_map: PolicyFeatureMap | None = None
+        if config.policy_feature_map:
+            self._feature_map = PolicyFeatureMap.load(config.policy_feature_map)
+            self._feature_map.validate_against_robot(
+                self.robot.observation_features, self.robot.action_features
+            )
+            self._check_ready_pose_against_fixed_actions()
+            self.logger.info(
+                "Policy feature map %s: state=%s action=%s fixed=%s",
+                config.policy_feature_map,
+                list(self._feature_map.state_names),
+                list(self._feature_map.action_names),
+                self._feature_map.fixed_actions,
+            )
         self.robot.connect()
+        if self._feature_map is not None:
+            try:
+                self._check_fixed_actions_reached()
+            except BaseException:
+                self.robot.disconnect()
+                raise
         self.camera_keys = tuple(self.robot.cameras.keys())
         self.backend = getattr(config, "backend", "grpc")
         self.camera_image_writer = (
@@ -276,6 +299,10 @@ class RobotClient:
 
         if self.uses_grpc_backend:
             lerobot_features = map_robot_keys_to_lerobot_features(self.robot)
+            if self._feature_map is not None:
+                lerobot_features = self._feature_map.apply_to_lerobot_features(
+                    lerobot_features, OBS_STATE
+                )
 
             self.policy_config = RemotePolicyConfig(
                 config.policy_type,
@@ -812,6 +839,8 @@ class RobotClient:
             return scheduled is None or scheduled <= time.monotonic()
 
     def _action_tensor_to_action_dict(self, action_tensor: torch.Tensor) -> dict[str, float]:
+        if self._feature_map is not None:
+            return self._feature_map.action_dict(action_tensor.reshape(-1).tolist())
         action_keys = list(self.robot.action_features)
         action_dim = int(action_tensor.shape[-1])
 
@@ -833,6 +862,61 @@ class RobotClient:
 
         action = {key: action_tensor[i].item() for i, key in enumerate(action_keys)}
         return action
+
+    def _check_ready_pose_against_fixed_actions(self) -> None:
+        """Refuse a launch whose ready pose would put held joints elsewhere.
+
+        connect() moves the robot to its ready pose; the first policy command
+        then sends the fixed_actions. Both must agree, or the held joints
+        (e.g. the torso) would jump on the first command.
+        """
+        robot_cfg = self.config.robot
+        if not getattr(robot_cfg, "move_to_ready_on_connect", False):
+            return
+        body_deg = getattr(robot_cfg, "ready_body_deg", None)
+        if body_deg is None:
+            from lerobot_robot_rby1.constants import ready_pose_for_version
+
+            version = str(getattr(robot_cfg, "version", "auto"))
+            body = ready_pose_for_version("1.2" if version == "auto" else version)[0]
+            body_deg = [math.degrees(v) for v in body]
+        names = (
+            [f"torso_{i}.pos" for i in range(6)]
+            + [f"right_arm_{i}.pos" for i in range(7)]
+            + [f"left_arm_{i}.pos" for i in range(7)]
+        )
+        ready = {name: math.radians(float(v)) for name, v in zip(names, body_deg)}
+        deviation = self._feature_map.fixed_action_deviation_deg(ready)
+        tol = self.config.fixed_action_tolerance_deg
+        too_far = {k: round(v, 2) for k, v in deviation.items() if v > tol}
+        if too_far:
+            raise ValueError(
+                "The robot's ready pose disagrees with policy_feature_map.fixed_actions by more than "
+                f"{tol} deg: {too_far}. Set --robot.ready_body_deg to the pose the policy was "
+                "trained in, or --robot.move_to_ready_on_connect=false with the robot already there."
+            )
+
+    def _check_fixed_actions_reached(self) -> None:
+        """After connect: the held joints must already be at their fixed values."""
+        reader = getattr(self.robot, "get_joint_positions", None)
+        measured = reader() if callable(reader) else self.robot.get_observation()
+        deviation = self._feature_map.fixed_action_deviation_deg(measured)
+        missing = [n for n in self._feature_map.fixed_actions if "_gripper_" not in n and n not in deviation]
+        if missing:
+            raise RuntimeError(f"cannot read the held joints {missing} from the robot")
+        tol = self.config.fixed_action_tolerance_deg
+        too_far = {k: round(v, 2) for k, v in deviation.items() if v > tol}
+        if too_far:
+            raise RuntimeError(
+                f"Held joints are more than {tol} deg from policy_feature_map.fixed_actions: {too_far}. "
+                "Move the robot to the policy's start pose first (e.g. ./rby1_zero_to_park.sh). "
+                "No command was sent."
+            )
+        self.logger.info(
+            "Held joints within %.1f deg of fixed_actions (max %.2f deg).",
+            tol,
+            max(deviation.values(), default=0.0),
+        )
 
     def _read_measured_joint_positions(self) -> tuple[dict[str, float] | None, str | None]:
         try:

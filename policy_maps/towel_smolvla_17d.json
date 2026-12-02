@@ -1,0 +1,54 @@
+{
+  "_comment": [
+    "RB-Y1 towel-folding SmolVLA (rby1_smolVLA_towl_261201, dataset rby1_towel8_real_17d).",
+    "Policy vector (17): right_arm 0-6, left_arm 0-6, right/left gripper, torso_5.",
+    "torso_0..4 are held at the dataset means (= the high park torso 0, 45, -70, 45, 0 deg);",
+    "the mobile base stays off. Robot: --robot.use_torso=true --robot.use_mobile_base=false.",
+    "Generated from dx_17d_mapping.json (names_17d, dropped_dims.*.action_mean)."
+  ],
+  "state_names": [
+    "right_arm_0.pos",
+    "right_arm_1.pos",
+    "right_arm_2.pos",
+    "right_arm_3.pos",
+    "right_arm_4.pos",
+    "right_arm_5.pos",
+    "right_arm_6.pos",
+    "left_arm_0.pos",
+    "left_arm_1.pos",
+    "left_arm_2.pos",
+    "left_arm_3.pos",
+    "left_arm_4.pos",
+    "left_arm_5.pos",
+    "left_arm_6.pos",
+    "right_gripper_0.pos",
+    "left_gripper_0.pos",
+    "torso_5.pos"
+  ],
+  "action_names": [
+    "right_arm_0.pos",
+    "right_arm_1.pos",
+    "right_arm_2.pos",
+    "right_arm_3.pos",
+    "right_arm_4.pos",
+    "right_arm_5.pos",
+    "right_arm_6.pos",
+    "left_arm_0.pos",
+    "left_arm_1.pos",
+    "left_arm_2.pos",
+    "left_arm_3.pos",
+    "left_arm_4.pos",
+    "left_arm_5.pos",
+    "left_arm_6.pos",
+    "right_gripper_0.pos",
+    "left_gripper_0.pos",
+    "torso_5.pos"
+  ],
+  "fixed_actions": {
+    "torso_0.pos": -2e-07,
+    "torso_1.pos": 0.7853985,
+    "torso_2.pos": -1.2216978,
+    "torso_3.pos": 0.7853981,
+    "torso_4.pos": -3e-07
+  }
+}
