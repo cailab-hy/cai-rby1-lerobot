@@ -160,6 +160,34 @@ The client refuses to start, before sending any command, when:
 - after connect, a held joint is more than `--fixed_action_tolerance_deg`
   (default 3) away from its fixed value.
 
+### Dataset-specific camera conversion (`--camera_preprocess`)
+
+The server only resizes camera images to the checkpoint's image shape (bilinear,
+aspect ratio ignored, no padding). When the training dataset converted images in
+another way, the client must apply the same conversion before transport.
+`--camera_preprocess` maps a camera key to a preset in `camera_preprocess.py`
+(gRPC backend only):
+
+| Preset | Conversion (input RGB 480x640) | Output |
+|---|---|---|
+| `dxreal_front` | PIL bilinear resize to 320x240 | 240x320 |
+| `dxreal_wrist_right` | `np.rot90(k=-1)` (clockwise), PIL bilinear to 180x240, pasted at x=70 on black | 240x320, cols 0-69 / 250-319 black |
+| `dxreal_wrist_left` | same with `np.rot90(k=1)` (counter-clockwise) | same |
+
+These reproduce `dxreal/dataset.py` `to_policy_image`, used for the towel datasets
+`rby1_towel8_real` / `rby1_towel8_real_17d`. Use `--image_resize_scale=1.0`: the
+images already have the policy resolution, so the server's restore/resize steps
+leave them unchanged. See `../run_lerobot_robot_client_smolVLA_towel.sh`:
+
+```bash
+lerobot-robot-client ... \
+  --camera_preprocess='{"camera1": "dxreal_front", "camera2": "dxreal_wrist_right", "camera3": "dxreal_wrist_left"}' \
+  --image_resize_scale=1.0 --jpeg_compression=true
+```
+
+`--save_camera_images=true` saves the converted images, i.e. what the server
+receives.
+
 ### Client camera-image capture
 
 The client can asynchronously save the exact camera images sent with inference

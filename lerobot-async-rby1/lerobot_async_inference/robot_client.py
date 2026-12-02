@@ -128,6 +128,7 @@ from .helpers import (
     map_robot_keys_to_lerobot_features,
     visualize_action_queue_size,
 )
+from .camera_preprocess import apply_camera_preprocess, validate_camera_preprocess_keys
 from .image_transport import JPEG_QUALITY, encode_observation_images
 from .trajectory import GripperPostprocessor, JerkLimitedTrajectory
 from .feature_map import PolicyFeatureMap
@@ -270,6 +271,19 @@ class RobotClient:
                 self.robot.disconnect()
                 raise
         self.camera_keys = tuple(self.robot.cameras.keys())
+        if config.camera_preprocess:
+            try:
+                validate_camera_preprocess_keys(config.camera_preprocess, self.camera_keys)
+            except BaseException:
+                self.robot.disconnect()
+                raise
+            self.logger.info("Camera preprocess (client, before transport): %s", config.camera_preprocess)
+            if config.image_resize_scale != 1.0:
+                self.logger.warning(
+                    "camera_preprocess already produces the policy resolution; image_resize_scale=%.3f "
+                    "downsamples it again before transport (use 1.0)",
+                    config.image_resize_scale,
+                )
         self.backend = getattr(config, "backend", "grpc")
         self.camera_image_writer = (
             CameraImageWriter(
@@ -547,14 +561,23 @@ class RobotClient:
             raise ValueError("Input observation needs to be a TimedObservation!")
 
         observation_to_send = obs
+        camera_preprocess = getattr(self.config, "camera_preprocess", None)
+        if camera_preprocess:
+            preprocess_start = time.perf_counter()
+            observation_to_send = replace(
+                obs, observation=apply_camera_preprocess(obs.get_observation(), camera_preprocess)
+            )
+            self.logger.debug(
+                "Camera preprocess: %.3fms", (time.perf_counter() - preprocess_start) * 1000
+            )
         if self.config.image_resize_scale != 1.0 or self.config.jpeg_compression:
             transport_observation, image_stats = encode_observation_images(
-                obs.get_observation(),
+                observation_to_send.get_observation(),
                 self.camera_keys,
                 self.config.image_resize_scale,
                 self.config.jpeg_compression,
             )
-            observation_to_send = replace(obs, observation=transport_observation)
+            observation_to_send = replace(observation_to_send, observation=transport_observation)
             compression_ratio = (
                 image_stats.original_bytes / image_stats.transport_bytes
                 if image_stats.transport_bytes

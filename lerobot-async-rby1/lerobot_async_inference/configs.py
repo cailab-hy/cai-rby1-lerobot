@@ -27,6 +27,7 @@ from .constants import (
     DEFAULT_ZMQ_TIMEOUT_MS,
     SUPPORTED_BACKENDS,
 )
+from .camera_preprocess import validate_camera_preprocess_presets
 from .image_transport import validate_image_resize_scale
 
 
@@ -291,6 +292,15 @@ class RobotClientConfig:
             "help": "Optional per-camera crop parameters as (top, left, height, width), applied on the client before sending observations"
         },
     )
+    # Per-camera conversion applied on the client before transport, to reproduce a
+    # dataset's own image conversion (rotation, letterbox bars). JSON object
+    # {camera key: preset}; presets are in camera_preprocess.py. Example for the
+    # towel SmolVLA: {"camera1": "dxreal_front", "camera2": "dxreal_wrist_right",
+    # "camera3": "dxreal_wrist_left"} with --image_resize_scale=1.0. gRPC only.
+    camera_preprocess: dict[str, str] = field(
+        default_factory=dict,
+        metadata={"help": "Per-camera preset applied on the client before sending (see camera_preprocess.py)"},
+    )
     zmq_timeout_ms: int = field(
         default=DEFAULT_ZMQ_TIMEOUT_MS,
         metadata={"help": "ZMQ send/recv timeout in milliseconds for the GR00T backend"},
@@ -429,6 +439,11 @@ class RobotClientConfig:
         if not self.left_wrist_camera_key:
             raise ValueError("left_wrist_camera_key cannot be empty")
 
+        self.camera_preprocess = {str(k): str(v) for k, v in self.camera_preprocess.items()}
+        validate_camera_preprocess_presets(self.camera_preprocess)
+        if self.camera_preprocess and self.backend != "grpc":
+            raise ValueError("camera_preprocess is supported only by the gRPC backend")
+
         normalized_crop_params = {}
         for key, value in self.image_crop_params.items():
             if len(value) != 4:
@@ -471,6 +486,7 @@ class RobotClientConfig:
             "camera_image_log_dir": self.camera_image_log_dir,
             "camera_image_save_every_n": self.camera_image_save_every_n,
             "image_crop_params": self.image_crop_params,
+            "camera_preprocess": self.camera_preprocess,
             "zmq_timeout_ms": self.zmq_timeout_ms,
             "front_camera_key": self.front_camera_key,
             "left_wrist_camera_key": self.left_wrist_camera_key,
