@@ -4,23 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lerobot_async_inference"
-version = "0.1.0"
+version = "0.3.1"
 description = "LeRobot async inference (gRPC / GR00T-ZMQ / Pi0.5-ZMQ) for RB-Y1"
 readme = "README.md"
 authors = [
   { name = "Rainbow Robotics" },
 ]
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 classifiers = [
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "License :: OSI Approved :: Apache Software License",
   "Operating System :: OS Independent",
 ]
 dependencies = [
-  "lerobot>=0.5.2",
-  "grpcio>=1.71.0",
-  "protobuf>=5.29.5",
+  "lerobot>=0.7.0,<0.8",
+  # AsyncInference gRPC code is vendored in lerobot_async_inference/transport
+  # (generated with grpcio-tools 1.73.1 / protobuf 6.31, lerobot's own minimums).
+  "grpcio>=1.73.1",
+  "protobuf>=6.31.1",
   "pyzmq>=26.2.1",
   "msgpack>=1.0.7,<2.0.0",
   "matplotlib>=3.10.0",
@@ -28,10 +32,23 @@ dependencies = [
   "torch",
 ]
 
+[project.urls]
+Homepage = "https://github.com/RainbowRobotics/rby1-lerobot"
+Repository = "https://github.com/RainbowRobotics/rby1-lerobot"
+Issues = "https://github.com/RainbowRobotics/rby1-lerobot/issues"
+
 [project.scripts]
-lerobot-policy-server = "lerobot_async_inference.policy_server:serve"
+rby1-policy-server = "lerobot_async_inference.policy_server:serve"
+rby1-robot-client = "lerobot_async_inference.robot_client:async_client"
+rby1-robot-replay = "lerobot_async_inference.robot_replay:main"
+# cai lab aliases used by run_lerobot_robot_client.sh and the GUIs.
+# (No "lerobot-policy-server" alias: lerobot 0.7 ships its own command with
+# that name for its Zenoh remote inference server. Use rby1-policy-server.)
 lerobot-robot-client = "lerobot_async_inference.robot_client:async_client"
 lerobot-robot-replay = "lerobot_async_inference.robot_replay:main"
+
+[tool.setuptools.package-data]
+"lerobot_async_inference.transport" = ["*.proto"]
 
 [tool.setuptools.packages.find]
 where = ["."]

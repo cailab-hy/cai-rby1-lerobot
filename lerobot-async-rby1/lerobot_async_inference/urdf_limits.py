@@ -219,7 +219,9 @@ def build_operational_profile(
 
 def validate_arm_action_map(action_names: Mapping[str, object] | list[str] | tuple[str, ...]) -> None:
     """Require an exact and complete 14-joint arm feature map."""
-    names = set(action_names)
+    # Robot plugin >= 0.2 (lerobot 0.7) names joints "right_arm_0.pos"; the
+    # URDF joint names are the bare "right_arm_0".
+    names = {str(name).removesuffix(".pos") for name in action_names}
     actual_arm_names = {name for name in names if name.startswith(("right_arm_", "left_arm_"))}
     expected = set(ARM_JOINT_NAMES)
     if actual_arm_names != expected:

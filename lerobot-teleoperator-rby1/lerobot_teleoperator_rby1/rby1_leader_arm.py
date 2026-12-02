@@ -7,7 +7,7 @@ and analog trigger per hand.  This teleoperator runs a 100 Hz background
 control loop on the leader arm hardware that applies:
 
     * a smooth cosine init trajectory to the configured ready pose
-    * gravity compensation, joint-limit barriers, viscous damping
+    * gravity compensation, joint-limit barriers, viscous friction compensation
     * button-driven free / hold mode switching
     * trigger read-back for gripper control
 
@@ -18,10 +18,12 @@ the follower's :meth:`send_action`'s job, per LeRobot convention.
 
 Action keys
 -----------
-    right_arm_0 … right_arm_6   (rad)
-    left_arm_0  … left_arm_6    (rad)
-    right_gripper_0             (1.0 = open, 0.0 = closed)
-    left_gripper_0              (1.0 = open, 0.0 = closed)
+    torso_0.pos … torso_5.pos           (rad; only with use_torso, a fixed
+                                         target: the leader arm has no torso)
+    right_arm_0.pos … right_arm_6.pos   (rad)
+    left_arm_0.pos  … left_arm_6.pos    (rad)
+    right_gripper_0.pos                 (1.0 = open, 0.0 = closed)
+    left_gripper_0.pos                  (1.0 = open, 0.0 = closed)
 
 Button mapping
 --------------
@@ -41,23 +43,32 @@ import numpy as np
 
 from lerobot.teleoperators.teleoperator import Teleoperator
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
+from lerobot_robot_rby1.joint_limits import RobotJointLimits, read_joint_limits
+from lerobot_robot_rby1.model_probe import resolve_model_version
 
 from .config_rby1_leader_arm import Rby1LeaderArmConfig
 from .constants import (
     ARM_DOF,
     LEFT_ARM_NAMES,
-    LEFT_ARM_Q_MAX,
-    LEFT_ARM_Q_MIN,
+    POS_SUFFIX,
     RIGHT_ARM_NAMES,
-    RIGHT_ARM_Q_MAX,
-    RIGHT_ARM_Q_MIN,
     TORSO_NAMES,
 )
 from .leader_arm_controller import LeaderArmControlLoop
 
 logger = logging.getLogger(__name__)
 
-_FALLBACK_URDF_PATH = "/home/nvidia/rby1-sdk/models/leader_arm/model.urdf"
+_URDF_ENV_VAR = "RBY1_LEADER_ARM_MODEL"
+# Source checkout of rby1-sdk in the home directory (the UPC default layout).
+_HOME_SDK_URDF_PATH = "~/rby1-sdk/models/leader_arm/model.urdf"
+
+# Settle time after switching the 12V rail on, before the Dynamixel bus is
+# probed. Mirrors the capacitor-stabilisation sleep in Rby1.connect().
+_POWER_SETTLE_TIME = 0.1
+# Return to the zero position at disconnect: how long to wait for the control
+# loop to start the motion, and extra time on top of its planned duration.
+_RETURN_START_TIMEOUT = 1.0
+_RETURN_MARGIN = 2.0
 
 
 class Rby1LeaderArm(Teleoperator):
@@ -74,18 +85,18 @@ class Rby1LeaderArm(Teleoperator):
         # rby1_sdk objects (set during connect).
         self._leader_arm = None
         self._control_loop: LeaderArmControlLoop | None = None
+        # Joint limits read from the robot in connect(); None when they could
+        # not be read and require_robot_joint_limits is False.
+        self._limits: RobotJointLimits | None = None
 
         # Thread-safe shared state — written by the 100 Hz control loop,
-        # read by get_action() / is_reset_complete() on the main thread.
+        # read by get_action() on the main thread.
         self._lock = threading.Lock()
         self._right_q = np.zeros(ARM_DOF)
         self._left_q = np.zeros(ARM_DOF)
         self._right_trigger: float = 0.0
         self._left_trigger: float = 0.0
         self._init_done: bool = False
-        self._reset_requested: bool = False
-        self._reset_right_arm_requested: bool = True
-        self._reset_left_arm_requested: bool = True
 
     # ------------------------------------------------------------------ #
     # Properties
@@ -109,12 +120,12 @@ class Rby1LeaderArm(Teleoperator):
             names += RIGHT_ARM_NAMES
         if cfg.use_left_arm:
             names += LEFT_ARM_NAMES
-        features: dict[str, type] = {n: float for n in names}
+        features: dict[str, type] = {f"{n}{POS_SUFFIX}": float for n in names}
         if cfg.use_gripper:
             if cfg.use_right_arm:
-                features["right_gripper_0"] = float
+                features[f"right_gripper_0{POS_SUFFIX}"] = float
             if cfg.use_left_arm:
-                features["left_gripper_0"] = float
+                features[f"left_gripper_0{POS_SUFFIX}"] = float
         return features
 
     @property
@@ -132,6 +143,14 @@ class Rby1LeaderArm(Teleoperator):
         rby = self._import_sdk()
         cfg = self._config
 
+        # 0. Power the 12V rail that feeds the leader-arm servos. This must
+        #    happen before the Dynamixel bus is opened below.
+        if cfg.auto_power_on_12v:
+            self._power_on_12v(rby, cfg)
+
+        # 0b. Joint limits of the robot the actions are meant for.
+        self._limits = self._read_robot_limits(cfg)
+
         model_path = self._resolve_urdf_path(cfg)
 
         logger.info("Initialising leader-arm device …")
@@ -145,7 +164,10 @@ class Rby1LeaderArm(Teleoperator):
         if len(active_ids) != expected:
             raise RuntimeError(
                 f"Leader-arm device count mismatch: expected {expected}, "
-                f"got {len(active_ids)} (active IDs: {active_ids})"
+                f"got {len(active_ids)} (active IDs: {active_ids}). "
+                "The leader-arm servos are powered from the RB-Y1 12V rail — "
+                "check that 12V is on, that the leader arm is plugged in, and "
+                "that teleop.robot_address points at your robot."
             )
 
         right_init_q = np.deg2rad(cfg.right_init_q_deg)
@@ -165,10 +187,19 @@ class Rby1LeaderArm(Teleoperator):
             barrier=cfg.joint_limit_barrier,
             gravity_scale=cfg.gravity_comp_scale,
             init_duration=cfg.init_duration,
+            resync_speed=np.deg2rad(cfg.resync_speed_deg_s),
+            return_speed=np.deg2rad(cfg.return_speed_deg_s),
         )
         self._leader_arm.start_control(self._control_loop)
 
         self._is_connected = True
+        if self._config.profile_out:
+            from lerobot_robot_rby1.profile import update_profile_section
+
+            path = update_profile_section(
+                self._config.profile_out, "teleop", {"type": self.name, "config": self._config}
+            )
+            logger.info(f"{self} config recorded in {path}.")
         logger.info(
             f"{self} control loop started. Waiting {cfg.startup_wait_time:.1f}s "
             "for leader arm to reach ready pose …"
@@ -183,14 +214,43 @@ class Rby1LeaderArm(Teleoperator):
         if not self._is_connected:
             return
         if self._leader_arm is not None:
+            if self._config.return_to_zero_on_disconnect and self._control_loop is not None:
+                self._return_to_zero(self._control_loop)
             try:
                 self._leader_arm.stop_control()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Error stopping leader arm control: {exc}")
             self._leader_arm = None
         self._control_loop = None
+        self._limits = None
         self._is_connected = False
         logger.info(f"{self} disconnected.")
+
+    @staticmethod
+    def _return_to_zero(loop: LeaderArmControlLoop) -> None:
+        """Bring the leader arm to its init pose and wait until it is there.
+
+        Never raises: the caller stops the control loop afterwards in any
+        case. Ctrl+C during the motion skips the rest of it.
+        """
+        try:
+            loop.request_return()
+            if not loop.return_started.wait(timeout=_RETURN_START_TIMEOUT):
+                logger.warning(
+                    "The leader-arm control loop is not running; the arm does not "
+                    "return to its zero position."
+                )
+                return
+            logger.info(
+                f"Leader arm returning to its zero position ({loop.return_duration:.1f} s; "
+                "Ctrl+C stops it where it is) ..."
+            )
+            if not loop.return_done.wait(timeout=loop.return_duration + _RETURN_MARGIN):
+                logger.warning("The leader arm did not reach its init pose in time.")
+        except KeyboardInterrupt:
+            logger.warning("Leader-arm return to the zero position interrupted.")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Leader-arm return to the zero position failed: {exc}")
 
     # ------------------------------------------------------------------ #
     # Calibration / Configuration
@@ -201,53 +261,6 @@ class Rby1LeaderArm(Teleoperator):
 
     def configure(self) -> None:
         pass
-
-    # ------------------------------------------------------------------ #
-    # Reset (for lerobot-record)
-    # ------------------------------------------------------------------ #
-
-    def request_reset(self) -> None:
-        """Trigger a non-blocking reset back to the ready pose."""
-        if not self._is_connected:
-            raise DeviceNotConnectedError(f"{self} is not connected.")
-
-        reset_right = bool(self._config.reset_right_arm_on_record)
-        reset_left = bool(self._config.reset_left_arm_on_record)
-        if not reset_right and not reset_left:
-            logger.info(
-                f"{self} record reset disabled for both arms; keeping current pose."
-            )
-            return
-
-        logger.info(f"{self} reset requested: moving leader arm to ready pose.")
-        with self._lock:
-            self._reset_right_arm_requested = reset_right
-            self._reset_left_arm_requested = reset_left
-            self._reset_requested = True
-            self._init_done = False
-
-    def is_reset_complete(self) -> bool:
-        """Return ``True`` once the requested reset trajectory has finished."""
-        if not self._is_connected:
-            raise DeviceNotConnectedError(f"{self} is not connected.")
-        with self._lock:
-            return self._init_done and not self._reset_requested
-
-    def reset(self) -> None:
-        """Block until the leader arm has returned to the ready pose."""
-        self.request_reset()
-
-        timeout_s = max(float(self._config.init_duration) + 2.0, 2.0)
-        deadline = time.time() + timeout_s
-        while time.time() < deadline:
-            if self.is_reset_complete():
-                logger.info(f"{self} reset complete.")
-                return
-            time.sleep(0.05)
-
-        logger.warning(
-            f"{self} reset timed out after {timeout_s:.1f}s; continuing."
-        )
 
     # ------------------------------------------------------------------ #
     # get_action
@@ -267,33 +280,34 @@ class Rby1LeaderArm(Teleoperator):
         action: dict[str, Any] = {}
 
         if cfg.use_torso:
-            # Leader arm has no torso DOFs — emit zeros as placeholder so
-            # action_features stay consistent with the follower robot.
-            for name in TORSO_NAMES:
-                action[name] = 0.0
+            # No torso on the leader arm: a fixed target (see torso_target_deg).
+            for name, deg in zip(TORSO_NAMES, cfg.torso_target_deg):
+                action[f"{name}{POS_SUFFIX}"] = float(np.deg2rad(deg))
 
         if cfg.use_right_arm:
             right_q_out = right_q.copy()
             right_q_out[6] += np.deg2rad(cfg.right_wrist_offset_deg)
-            right_q_out = np.clip(right_q_out, RIGHT_ARM_Q_MIN, RIGHT_ARM_Q_MAX)
+            if self._limits is not None:
+                right_q_out = np.clip(right_q_out, *self._limits.right_arm)
             for i, name in enumerate(RIGHT_ARM_NAMES):
-                action[name] = float(right_q_out[i])
+                action[f"{name}{POS_SUFFIX}"] = float(right_q_out[i])
 
         if cfg.use_left_arm:
             left_q_out = left_q.copy()
             left_q_out[6] += np.deg2rad(cfg.left_wrist_offset_deg)
-            left_q_out = np.clip(left_q_out, LEFT_ARM_Q_MIN, LEFT_ARM_Q_MAX)
+            if self._limits is not None:
+                left_q_out = np.clip(left_q_out, *self._limits.left_arm)
             for i, name in enumerate(LEFT_ARM_NAMES):
-                action[name] = float(left_q_out[i])
+                action[f"{name}{POS_SUFFIX}"] = float(left_q_out[i])
 
         if cfg.use_gripper:
             tmax = cfg.gripper_trigger_max
             if cfg.use_right_arm:
-                action["right_gripper_0"] = float(
+                action[f"right_gripper_0{POS_SUFFIX}"] = float(
                     np.clip(right_trigger / tmax, 0.0, 1.0)
                 )
             if cfg.use_left_arm:
-                action["left_gripper_0"] = float(
+                action[f"left_gripper_0{POS_SUFFIX}"] = float(
                     np.clip(left_trigger / tmax, 0.0, 1.0)
                 )
 
@@ -322,20 +336,133 @@ class Rby1LeaderArm(Teleoperator):
         return rby
 
     @staticmethod
+    def _read_robot_limits(cfg: Rby1LeaderArmConfig) -> RobotJointLimits | None:
+        """Read the joint position limits from the robot at ``cfg.robot_address``.
+
+        The arm targets are clipped to them in :meth:`get_action`, and the
+        fixed torso target is checked against them here. Returns ``None``
+        (after a warning) when the robot cannot be read and
+        ``require_robot_joint_limits`` is False.
+        """
+        try:
+            limits = read_joint_limits(cfg.robot_address, cfg.connect_timeout_sec)
+        except Exception as exc:
+            if cfg.require_robot_joint_limits:
+                raise RuntimeError(
+                    f"Could not read the joint limits from the RB-Y1 at '{cfg.robot_address}': {exc} "
+                    "The leader arm clips its output to the robot's joint limits. Check "
+                    "--teleop.robot_address and that the robot is on, or pass "
+                    "--teleop.require_robot_joint_limits=false to use the leader arm without "
+                    "a robot (its output is then not clipped)."
+                ) from exc
+            logger.warning(
+                f"Could not read the joint limits from the RB-Y1 at '{cfg.robot_address}' ({exc}); "
+                "the leader-arm output is NOT clipped to the robot's joint limits."
+            )
+            return None
+
+        logger.info(f"Joint limits read from RB-Y1 model='{limits.model}' version='{limits.version}'.")
+        if limits.version and limits.version != cfg.version:
+            logger.warning(
+                f"The robot reports version '{limits.version}' but teleop.version is '{cfg.version}': "
+                "the leader-arm init pose is chosen by teleop.version and may not match the "
+                "robot's ready pose."
+            )
+        if cfg.use_torso:
+            lo, hi = (np.rad2deg(q) for q in limits.torso)
+            for i, value in enumerate(cfg.torso_target_deg):
+                if not lo[i] - 1e-6 <= value <= hi[i] + 1e-6:
+                    raise ValueError(
+                        f"Rby1LeaderArmConfig.torso_target_deg[{i}] = {value} is outside the robot's "
+                        f"torso_{i} joint limit [{lo[i]:.1f}, {hi[i]:.1f}] deg."
+                    )
+        return limits
+
+    @staticmethod
+    def _power_on_12v(rby: Any, cfg: Rby1LeaderArmConfig) -> None:
+        """Power the 12V rail that supplies the leader-arm Dynamixel servos.
+
+        ``lerobot-teleoperate`` connects the teleoperator before the robot, so
+        the follower's ``power_on(".*")`` has not run yet and the servos would
+        not answer ``initialize()``. This mirrors the RB-Y1 SDK examples, which
+        call ``power_on("12v")`` before touching the leader arm.
+
+        Uses a short-lived A-template handle — the gRPC backend is the same for
+        every model (see ``lerobot_robot_rby1.model_probe``), and the follower
+        robot keeps ownership of servos, control manager and command streams.
+        A connection failure is only a warning here: 12V may already be on.
+        Reading the joint limits afterwards reports an unreachable robot.
+        """
+        timeout_ms = max(1, int(round(cfg.connect_timeout_sec * 1000.0)))
+        unreachable = (
+            f"Could not reach the RB-Y1 at '{cfg.robot_address}' to check the "
+            "12V rail; continuing. Pass teleop.robot_address if the robot "
+            "lives elsewhere."
+        )
+
+        # The handle must be of the robot's own model: a Model A handle on a
+        # Model M robot fails in is_power_on() (joint state size mismatch).
+        try:
+            model, _ = resolve_model_version("auto", "auto", cfg.robot_address, cfg.connect_timeout_sec)
+            robot = rby.create_robot(cfg.robot_address, model)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"{unreachable} ({exc})")
+            return
+
+        try:
+            try:
+                connected = robot.connect(max_retries=1, timeout_ms=timeout_ms)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"{unreachable} ({exc})")
+                return
+            if not connected:
+                logger.warning(unreachable)
+                return
+
+            if robot.is_power_on("12v"):
+                logger.info("RB-Y1 12V rail already on.")
+                return
+
+            logger.info("Powering on the RB-Y1 12V rail for the leader arm ...")
+            if not robot.power_on("12v"):
+                raise RuntimeError(
+                    "Failed to power on the RB-Y1 12V rail; the leader-arm "
+                    "servos will not respond."
+                )
+            time.sleep(_POWER_SETTLE_TIME)
+        finally:
+            try:
+                robot.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
     def _resolve_urdf_path(cfg: Rby1LeaderArmConfig) -> str:
-        """Find the leader-arm URDF, honouring the user's override first."""
+        """Find the leader-arm URDF.
+
+        Order: ``leader_arm_model_path`` → ``$RBY1_LEADER_ARM_MODEL`` → the
+        ``models/`` directory next to an editable rby1_sdk install →
+        ``~/rby1-sdk``. The PyPI rby1-sdk wheel does not ship the model.
+        """
         if cfg.leader_arm_model_path is not None:
             return cfg.leader_arm_model_path
+        env_path = os.environ.get(_URDF_ENV_VAR)
+        if env_path:
+            return env_path
 
         import importlib.resources
 
         sdk_path = str(importlib.resources.files("rby1_sdk"))
-        candidate = f"{sdk_path}/../models/leader_arm/model.urdf"
-        if os.path.isfile(candidate):
-            return candidate
-        if os.path.isfile(_FALLBACK_URDF_PATH):
-            return _FALLBACK_URDF_PATH
+        candidates = [
+            os.path.normpath(f"{sdk_path}/../models/leader_arm/model.urdf"),
+            os.path.expanduser(_HOME_SDK_URDF_PATH),
+        ]
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
         raise FileNotFoundError(
-            "Could not find leader arm URDF model. "
-            "Set leader_arm_model_path in Rby1LeaderArmConfig."
+            "Could not find the leader arm URDF (models/leader_arm/model.urdf from an "
+            "rby1-sdk source checkout; the PyPI wheel does not include it). Looked in: "
+            f"{', '.join(candidates)}. Pass --teleop.leader_arm_model_path=<path> or set "
+            f"{_URDF_ENV_VAR}."
         )

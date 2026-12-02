@@ -36,6 +36,13 @@ RIGHT_ARM_NAMES: list[str] = [f"right_arm_{i}" for i in range(ARM_DOF)]
 LEFT_ARM_NAMES: list[str] = [f"left_arm_{i}" for i in range(ARM_DOF)]
 GRIPPER_NAMES: list[str] = ["right_gripper_0", "left_gripper_0"]
 
+# LeRobot key convention: joint / gripper positions carry a ".pos" suffix
+# (see lerobot.robots.lekiwi). lerobot-rollout filters the robot features by
+# this suffix, so bare names are dropped from the policy-facing tensors. The
+# names above stay bare — they are the base for the ".pos", ".vel" and
+# ".torque" observation channels.
+POS_SUFFIX = ".pos"
+
 # Mobile-base velocity action keys (body frame), following the LeRobot
 # convention used by LeKiwi: linear x / y (m/s) and yaw rate (rad/s).
 BASE_VEL_NAMES: list[str] = ["x.vel", "y.vel", "theta.vel"]
@@ -52,50 +59,14 @@ LEFT_EE_NAMES: list[str] = [f"left_ee.{s}" for s in EE_SUFFIXES]
 ALL_JOINT_NAMES: list[str] = TORSO_NAMES + RIGHT_ARM_NAMES + LEFT_ARM_NAMES
 
 # ---------------------------------------------------------------------------
-# Physical joint limits from the rby1m URDF (radians).
-# Order: torso (6) | right_arm (7) | left_arm (7).
-# Outgoing position commands are clipped to these bounds.
-# ---------------------------------------------------------------------------
-
-TORSO_Q_MIN = np.array(
-    [-0.261799388, -0.523598776, -2.617993878, -0.785398163, -0.523598776, -2.356194490]
-)
-TORSO_Q_MAX = np.array(
-    [0.261799388, 1.570796327, 1.570796327, 1.570796327, 0.523598776, 2.356194490]
-)
-
-RIGHT_ARM_Q_MIN = np.array(
-    [-3.141592654, -3.141592654, -3.141592654, -2.617993878, -3.141592654, -1.570796327, -2.705260340]
-)
-RIGHT_ARM_Q_MAX = np.array(
-    [3.141592654, 0.017453293, 3.141592654, 0.017453293, 3.141592654, 1.919862177, 2.705260340]
-)
-
-LEFT_ARM_Q_MIN = np.array(
-    [-3.141592654, -0.017453293, -3.141592654, -2.617993878, -3.141592654, -1.570796327, -2.705260340]
-)
-LEFT_ARM_Q_MAX = np.array(
-    [3.141592654, 3.141592654, 3.141592654, 0.017453293, 3.141592654, 1.919862177, 2.705260340]
-)
-
-# ---------------------------------------------------------------------------
 # EE action mode defaults (Cartesian impedance).
 # ---------------------------------------------------------------------------
 
-# Nullspace arm targets (degrees) used by the per-component Cartesian solver.
+# Nullspace arm targets (degrees) used by the EE arm solvers.
 DEFAULT_NULL_RIGHT_DEG = [40.0, -30.0, -5.0, -135.0, -10.0, 20.0,  40.0]
 DEFAULT_NULL_LEFT_DEG  = [40.0,  30.0, -5.0, -135.0,  10.0, 20.0, -40.0]
 
 # Joint limits enforced by the Cartesian impedance solvers (radians).
-DEFAULT_WB_JOINT_LIMITS: JointLimits = {
-    "right_arm_3": (-2.6, -0.5),
-    "right_arm_5": (0.2, 1.9),
-    "left_arm_3":  (-2.6, -0.5),
-    "left_arm_5":  (0.2, 1.9),
-    "torso_1":     (-0.523598776, 1.3),
-    "torso_2":     (-2.617993878, -0.2),
-}
-
 DEFAULT_TORSO_JOINT_LIMITS: JointLimits = {
     "torso_1": (-0.523598776, 1.6),
     "torso_2": (-2.617993878, -0.2),
@@ -104,13 +75,13 @@ DEFAULT_TORSO_JOINT_LIMITS: JointLimits = {
 DEFAULT_RIGHT_ARM_JOINT_LIMITS: JointLimits = {"right_arm_3": (-2.6, -0.5)}
 DEFAULT_LEFT_ARM_JOINT_LIMITS: JointLimits  = {"left_arm_3":  (-2.6, -0.5)}
 
-# Cartesian add_target gain tuples for rby1_sdk add_target(...):
-# (linear_acc_limit, linear_vel_limit, angular_acc_limit, angular_vel_limit).
+# Cartesian target limit tuples, passed positionally to rby1_sdk
+# CartesianImpedanceControlCommandBuilder.add_target(ref, link, T, ...):
+#   (linear_velocity_limit [m/s], angular_velocity_limit [rad/s],
+#    linear_acceleration_limit [m/s^2], angular_acceleration_limit [rad/s^2])
 _PI = math.pi
-TORSO_TARGET_GAINS_WB = (1.0, _PI * 0.5, 10.0, _PI * 20.0)
-TORSO_TARGET_GAINS_PC = (1.0, _PI * 0.5, 20.0, _PI * 40.0)
-ARM_TARGET_GAINS_WB   = (2.0, _PI * 2.0,  20.0, _PI * 80.0)
-ARM_TARGET_GAINS_PC   = (3.0, _PI * 2.0, 150.0, _PI * 80.0)
+TORSO_TARGET_GAINS = (1.0, _PI * 0.5, 20.0, _PI * 40.0)
+ARM_TARGET_GAINS   = (3.0, _PI * 2.0, 150.0, _PI * 80.0)
 
 # ---------------------------------------------------------------------------
 # Dynamixel gripper bus (two motors on /dev/rby1_gripper).
@@ -122,3 +93,42 @@ GRIPPER_IDS = [0, 1]
 GRIPPER_HOMING_TORQUE = 0.46     # Nm, applied during the homing sweeps
 GRIPPER_HOMING_STEPS = 30        # 0.1 s x 30 = 3 s per direction
 GRIPPER_POSITION_TORQUE = 0.46   # Nm, max torque in position mode
+GRIPPER_PING_TIMEOUT_S = 10.0    # wait for the motors to boot after flange power-on
+
+# ---------------------------------------------------------------------------
+# Ready pose (radians) — a safe, known configuration the robot moves to on
+# connect.
+#
+# RB-Y1 v1.2 and v1.3 differ in the joint configuration near the wrist, so each
+# version needs its own arm ready pose. The v1.3 pose zeroes the three wrist
+# joints (arm_4, arm_5, arm_6). The torso and head poses are version-independent.
+# ---------------------------------------------------------------------------
+
+# rainbow's original ready pose
+# READY_TORSO = np.deg2rad([0.0, 0.0, 0.0, 20.0, 0.0, 0.0])
+# READY_HEAD = np.deg2rad([0.0, 49.0])  # head_0, head_1
+
+# cai lab's ready pose
+READY_TORSO = np.deg2rad([0.0, 0.0, 0.0, 30.0, 0.0, 0.0])
+READY_HEAD = np.deg2rad([0.0, -35.0])  # head_0, head_1
+
+# v1.2 (and earlier) arm ready pose.
+READY_RIGHT = np.deg2rad([15.0, -65.0, -15.0, -115.0, 75.0, -65.0, -5.0])
+READY_LEFT = np.deg2rad([15.0, 65.0, 15.0, -115.0, -75.0, -65.0, -5.0])
+READY_POSE = np.concatenate([READY_TORSO, READY_RIGHT, READY_LEFT])  # (20,)
+
+# v1.3 arm ready pose: wrist joints (arm_4, arm_5, arm_6) are zeroed.
+READY_RIGHT_V13 = np.deg2rad([15.0, -65.0, -15.0, -115.0, 0.0, 0.0, 0.0])
+READY_LEFT_V13 = np.deg2rad([15.0, 65.0, 15.0, -115.0, 0.0, 0.0, 0.0])
+READY_POSE_V13 = np.concatenate([READY_TORSO, READY_RIGHT_V13, READY_LEFT_V13])  # (20,)
+
+
+def ready_pose_for_version(version: str):
+    """Return ``(body_pose, right_arm, left_arm, head)`` for a firmware version.
+
+    ``body_pose`` is the 20-DOF [torso | right arm | left arm] vector. v1.3 uses
+    the wrist-zeroed arm pose; every other version uses the v1.2 pose.
+    """
+    if (version or "").strip() == "1.3":
+        return READY_POSE_V13, READY_RIGHT_V13, READY_LEFT_V13, READY_HEAD
+    return READY_POSE, READY_RIGHT, READY_LEFT, READY_HEAD

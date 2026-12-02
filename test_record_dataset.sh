@@ -92,6 +92,7 @@ exec lerobot-record \
     }
   }' \
   --teleop.type=rby1_leader_arm \
+  --teleop.robot_address="${ROBOT_ADDRESS}" \
   --dataset.repo_id=local/test_dataset \
   --dataset.root="${SCRIPT_DIR}/test_dataset" \
   --dataset.push_to_hub=false \

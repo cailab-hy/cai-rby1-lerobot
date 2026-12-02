@@ -58,9 +58,19 @@ lerobot-robot-client \
   --fps=15 \
   --image_resize_scale=1.0 \
   --jpeg_compression=true \
-  --robot.use_impedance=true \
-  --robot.impedance_damping_ratio=1.1 \
-  --robot.impedance_stiffness='[400,400,400,400,400,400,120,120,120,120,120,120,120,120,120,120,120,120,120,120]'
+  --robot.use_joint_impedance=true \
+  --robot.joint_impedance_damping_ratio=1.1 \
+  --robot.joint_impedance_torso_stiffness='[400,400,400,400,400,400]' \
+  --robot.joint_impedance_arm_stiffness='[120,120,120,120,120,120,120]' \
+  --robot.joint_impedance_torso_torque_limit='[500,500,500,500,500,500]' \
+  --robot.joint_impedance_arm_torque_limit='[40,40,40,40,40,40,40]'
+# lerobot 0.7 upgrade (plugin 0.3.1): the impedance options were renamed
+# (use_impedance -> use_joint_impedance, impedance_* -> joint_impedance_*; the
+# 20-value stiffness is now a 6-value torso + a 7-value arm list used for both
+# arms). The torque limits are pinned to the pre-upgrade defaults
+# (torso 500 Nm, arm 40 Nm): plugin 0.3.1 lowered the defaults to
+# torso [270,270,270,120,120,120] / arm [30,30,25,18,8,8,8], which would make
+# the arms noticeably more compliant than what this script was tuned with.
 
 # --- Language task settings ---
 # Pick up the bowl and place it in the box.
@@ -74,8 +84,8 @@ lerobot-robot-client \
 #   --save_camera_images=true \
 #   --camera_image_log_dir=logs/camera_capture \
 #   --camera_image_save_every_n=1 \
-#   --robot.use_impedance=true \
-#   --robot.impedance_damping_ratio=1.0
+#   --robot.use_joint_impedance=true \
+#   --robot.joint_impedance_damping_ratio=1.0
 
 # --- Realsense camera settings ---
 #       "exposure": 8333,

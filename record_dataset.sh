@@ -46,6 +46,7 @@ exec lerobot-record \
     }
   }' \
   --teleop.type=rby1_leader_arm \
+  --teleop.robot_address=192.168.1.201:50051 \
   --dataset.repo_id=local/rby1-table-bussing-left-only-v2 \
   --dataset.root="${SCRIPT_DIR}/datasets_table_bushing_left_only_v2" \
   --dataset.push_to_hub=false \

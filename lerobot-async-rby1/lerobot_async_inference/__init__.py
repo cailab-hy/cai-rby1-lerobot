@@ -13,18 +13,17 @@
 # limitations under the License.
 
 """
-Async inference server/client.
+Async inference server/client (gRPC / GR00T-ZMQ / Pi0.5-ZMQ) for RB-Y1.
 
-Requires: ``pip install 'lerobot[async]'``
+lerobot 0.7.0 removed the ``AsyncInference`` gRPC service this package is
+built on; it is vendored in ``lerobot_async_inference.transport`` (same wire
+protocol as lerobot <= 0.6.x), so the package runs on lerobot 0.7.x.
+Install with ``pip install -e lerobot-async-rby1``.
 
 Available modules (import directly)::
 
     from lerobot_async_inference.policy_server import ...
     from lerobot_async_inference.robot_client import ...
 """
-
-from lerobot.utils.import_utils import require_package
-
-require_package("grpcio", extra="async", import_name="grpc")
 
 __all__: list[str] = []

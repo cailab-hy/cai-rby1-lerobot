@@ -3,6 +3,17 @@
 A standalone package that extracts LeRobot's `async_inference` module for RB-Y1.
 It supports the GR00T-ZMQ / Pi0.5-ZMQ backends alongside the gRPC backend.
 
+> **lerobot 0.7.x (cai lab fork).** LeRobot 0.7.0 removed the `AsyncInference`
+> gRPC service (Rainbow Robotics dropped this package upstream for the same
+> reason). This fork vendors the service in `lerobot_async_inference/transport/`
+> (`async_inference.proto` + generated code) with the same wire protocol as
+> lerobot <= 0.6.x, so the client/server run on lerobot 0.7.x.
+>
+> **Start the policy server with `rby1-policy-server`** (or
+> `python -m lerobot_async_inference.policy_server`). On lerobot 0.7,
+> `lerobot-policy-server` is LeRobot's *own* Zenoh remote-inference server, a
+> different program with different options. `lerobot-robot-client` is unchanged.
+
 ## Installation
 
 ```bash
@@ -14,6 +25,7 @@ pip install -e .   # this package
 | Module | Description |
 |--------|-------------|
 | `policy_server.py` | gRPC policy server |
+| `transport/` | Vendored `AsyncInference` gRPC service (removed from lerobot 0.7) |
 | `robot_client.py` | Robot client (gRPC / groot_zmq / pi05_zmq) |
 | `robot_replay.py` | Replay recorded actions (JSONL) |
 | `trajectory.py` | Stateful jerk-limited command generation |
@@ -24,16 +36,16 @@ pip install -e .   # this package
 
 ```bash
 # Policy server
-lerobot-policy-server --host=0.0.0.0 --port=8080
+rby1-policy-server --host=0.0.0.0 --port=8080
 
 # Robot client (gRPC)
-lerobot-robot-client --server_address=127.0.0.1:8080 --robot.type=rby1
+rby1-robot-client --server_address=127.0.0.1:8080 --robot.type=rby1
 
 # Robot client (GR00T ZMQ)
-lerobot-robot-client --backend=groot_zmq --robot.type=rby1 --server_address=127.0.0.1:5555
+rby1-robot-client --backend=groot_zmq --robot.type=rby1 --server_address=127.0.0.1:5555
 
 # Action replay
-lerobot-robot-replay --robot.type=rby1 --actions-file=actions.jsonl --fps=30
+rby1-robot-replay --robot.type=rby1 --actions_file=actions.jsonl --fps=30
 ```
 
 Running via `python -m lerobot_async_inference.robot_client` works the same way.
@@ -125,7 +137,7 @@ lerobot-robot-client \
 server option is needed:
 
 ```bash
-lerobot-policy-server --host=0.0.0.0 --port=8080 --fps=15
+rby1-policy-server --host=0.0.0.0 --port=8080 --fps=15
 ```
 
 ### Client camera-image capture

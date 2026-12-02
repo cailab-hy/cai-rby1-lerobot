@@ -15,7 +15,7 @@
 """
 Example command:
 ```shell
-python src/lerobot/async_inference/robot_client.py \
+rby1-robot-client \
     --robot.type=so100_follower \
     --robot.port=/dev/tty.usbmodem58760431541 \
     --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 1920, height: 1080, fps: 30}}" \
@@ -34,7 +34,7 @@ python src/lerobot/async_inference/robot_client.py \
 
 GR00T ZMQ example:
 
-python -m lerobot.async_inference.robot_client \
+rby1-robot-client \
   --backend=groot_zmq \
   --robot.type=rby1 \
   --server_address=127.0.0.1:5555  \
@@ -46,7 +46,7 @@ python -m lerobot.async_inference.robot_client \
 
 Pi05 ZMQ example:
 
-python -m lerobot.async_inference.robot_client \
+rby1-robot-client \
   --backend=pi05_zmq \
   --robot.type=rby1 \
   --server_address=127.0.0.1:5556 \
@@ -89,10 +89,7 @@ from lerobot.robots import (  # noqa: F401
     omx_follower,
     so_follower,
 )
-from lerobot.transport import (
-    services_pb2,  # type: ignore
-    services_pb2_grpc,  # type: ignore
-)
+from .transport import services_pb2, services_pb2_grpc
 from lerobot.transport.utils import grpc_channel_options, send_bytes_in_chunks
 from lerobot.utils.import_utils import register_third_party_plugins
 
@@ -165,6 +162,20 @@ def get_remote_backend_spec(backend: str) -> dict[str, Any] | None:
 
 
 
+
+def _rekey_to_features(mapping: dict, feature_names: list[str]) -> dict:
+    """Return ``mapping`` keyed by ``feature_names``, accepting bare or ``.pos`` keys.
+
+    ``right_arm_0`` and ``right_arm_0.pos`` name the same joint; keys that match
+    no feature are kept unchanged.
+    """
+    by_base = {str(key).removesuffix(".pos"): value for key, value in mapping.items()}
+    result = dict(mapping)
+    for name in feature_names:
+        if name not in result and name.removesuffix(".pos") in by_base:
+            result[name] = by_base[name.removesuffix(".pos")]
+    return result
+
 class RobotClient:
     prefix = "robot_client"
     logger = get_logger(prefix)
@@ -205,6 +216,18 @@ class RobotClient:
                     urdf_limits.sha256,
                     profile.name,
                 )
+            # Limit tables are keyed by URDF joint name ("right_arm_0") or, in
+            # explicit configs, by either form; the robot's action features carry
+            # the lerobot ".pos" suffix since plugin 0.2. Re-key every table to
+            # the robot's own feature names.
+            feature_names = list(self.robot.action_features)
+            arms_cfg = config.trajectory_postprocess.arms
+            arms_cfg.position_limits = _rekey_to_features(arms_cfg.position_limits, feature_names)
+            arms_cfg.velocity_limits = _rekey_to_features(arms_cfg.velocity_limits, feature_names)
+            arms_cfg.acceleration_limits = _rekey_to_features(arms_cfg.acceleration_limits, feature_names)
+            arms_cfg.jerk_limits = _rekey_to_features(arms_cfg.jerk_limits, feature_names)
+            grippers_cfg = config.trajectory_postprocess.grippers
+            grippers_cfg.rate_limits = _rekey_to_features(grippers_cfg.rate_limits, feature_names)
             arm_names = [name for name in self.robot.action_features if "_arm_" in name]
             limit_maps = {
                 "position": config.trajectory_postprocess.arms.position_limits,
@@ -313,6 +336,7 @@ class RobotClient:
         self._refill_in_flight = False
         self._refill_request_sent = False
         self.action_queue_size = []
+        self._logged_action_dim_mismatch = False
         self.start_barrier = threading.Barrier(2)  # 2 threads: action receiver, control loop
 
         trajectory_cfg = config.trajectory_postprocess
@@ -788,7 +812,26 @@ class RobotClient:
             return scheduled is None or scheduled <= time.monotonic()
 
     def _action_tensor_to_action_dict(self, action_tensor: torch.Tensor) -> dict[str, float]:
-        action = {key: action_tensor[i].item() for i, key in enumerate(self.robot.action_features)}
+        action_keys = list(self.robot.action_features)
+        action_dim = int(action_tensor.shape[-1])
+
+        if action_dim < len(action_keys):
+            raise ValueError(
+                f"Received action tensor with {action_dim} dims, "
+                f"but robot exposes {len(action_keys)} action features: {action_keys}"
+            )
+
+        if action_dim > len(action_keys) and not self._logged_action_dim_mismatch:
+            self.logger.warning(
+                "Received action tensor with %d dims, but robot exposes %d action features; "
+                "ignoring trailing action dims. Enable the matching robot gripper feature "
+                "if the policy should control a real gripper.",
+                action_dim,
+                len(action_keys),
+            )
+            self._logged_action_dim_mismatch = True
+
+        action = {key: action_tensor[i].item() for i, key in enumerate(action_keys)}
         return action
 
     def _read_measured_joint_positions(self) -> tuple[dict[str, float] | None, str | None]:

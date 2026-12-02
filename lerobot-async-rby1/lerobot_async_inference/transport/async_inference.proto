@@ -1,0 +1,46 @@
+// AsyncInference gRPC service for lerobot-async-rby1.
+//
+// lerobot 0.7.0 removed this service (and its messages) from
+// lerobot/transport/services.proto; it is restored here unchanged so the
+// RB-Y1 async client/server keep working on lerobot 0.7.x.
+//
+// Wire compatibility: the package ("transport"), message names, field numbers
+// and RPC names are identical to lerobot <= 0.6.x, so a 0.7-based client can
+// still talk to a 0.6-based policy server and vice versa. Empty and
+// TransferState are reused from lerobot's own services.proto (still present
+// in 0.7.0) so both files can be loaded in one process without clashes.
+//
+// Regenerate (from lerobot-async-rby1/, with grpcio-tools installed):
+//   python -m grpc_tools.protoc -I. -I"$(python -c 'import lerobot,os;print(os.path.dirname(os.path.dirname(lerobot.__file__)))')" \
+//     --python_out=. --grpc_python_out=. lerobot_async_inference/transport/async_inference.proto
+
+syntax = "proto3";
+
+package transport;
+
+import "lerobot/transport/services.proto";
+
+service AsyncInference {
+  // Robot -> Policy to share observations with a remote inference server
+  // Policy -> Robot to share actions predicted for given observations
+  rpc SendObservations(stream Observation) returns (Empty);
+  rpc GetActions(Empty) returns (Actions);
+  rpc SendPolicyInstructions(PolicySetup) returns (Empty);
+  rpc Ready(Empty) returns (Empty);
+}
+
+message Observation {
+  // sent by Robot, to remote Policy
+  TransferState transfer_state = 1;  // Observations can be streamed exceeding 4MB of size
+  bytes data = 2;
+}
+
+message Actions {
+  // sent by remote Policy, to Robot
+  bytes data = 1;
+}
+
+message PolicySetup {
+  // sent by Robot to remote server, to init Policy
+  bytes data = 1;
+}

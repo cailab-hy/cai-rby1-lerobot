@@ -4,10 +4,10 @@ Implements the :class:`lerobot.robots.robot.Robot` abstract class so the RB-Y1
 can be used with the standard LeRobot tools (data collection, teleoperation,
 imitation-learning inference).
 
-Joint layout (Model M, 26-DOF)::
+Joint layout (Model A and Model M; Model M shown, 26-DOF)::
 
     wheel_fr/fl/rr/rl   mobility            (excluded from obs/action)
-    torso_0 .. torso_5  torso, 6 DOF        (observation only by default)
+    torso_0 .. torso_5  torso, 6 DOF        (obs + action with use_torso)
     right_arm_0 .. _6   right arm, 7 DOF    (obs + action)
     left_arm_0 .. _6    left arm, 7 DOF     (obs + action)
     head_0, head_1      head                (excluded from obs/action)
@@ -32,6 +32,7 @@ Cartesian impedance solver.  This is the mode produced by the
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any
@@ -44,6 +45,8 @@ from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnected
 
 from . import command_builders as cb
 from . import model_probe
+from . import profile as rprofile
+from .action_period import ActionPeriodEstimator
 from .config_rby1 import (
     READY_HEAD,
     READY_LEFT,
@@ -57,20 +60,16 @@ from .constants import (
     BASE_VEL_NAMES,
     LEFT_ARM_NAMES,
     LEFT_EE_NAMES,
+    POS_SUFFIX,
     RIGHT_ARM_NAMES,
     RIGHT_EE_NAMES,
     TORSO_DOF,
     TORSO_EE_NAMES,
     TORSO_NAMES,
-    TOTAL_BODY_DOF,
 )
 from .gripper import Rby1Gripper
 
 logger = logging.getLogger(__name__)
-
-# Body-position slices within the 20-DOF [torso | right arm | left arm] vector.
-_RIGHT_ARM_BODY_SLICE = slice(TORSO_DOF, TORSO_DOF + ARM_DOF)          # 6:13
-_LEFT_ARM_BODY_SLICE = slice(TORSO_DOF + ARM_DOF, TOTAL_BODY_DOF)      # 13:20
 
 # Link indices for forward kinematics, matching the order of the link list
 # passed to ``make_state`` in connect() (EE-pose observations, EE mode only).
@@ -79,21 +78,24 @@ _IDX_BASE, _IDX_TORSO_5, _IDX_RIGHT_ARM_6, _IDX_LEFT_ARM_6 = range(4)
 
 
 class Rby1(Robot):
-    """LeRobot Robot implementation for the Rainbow Robotics RB-Y1 (Model M).
+    """LeRobot Robot implementation for the Rainbow Robotics RB-Y1 (Model A and M).
 
     Observation features
     --------------------
-    * Joint positions (radians) for each enabled group: ``torso_0..5`` (only
-      when ``use_torso``), ``right_arm_0..6``, ``left_arm_0..6``.
-    * Gripper positions (normalised, 1.0 = open) for each enabled arm.
+    * Joint positions (radians) for each enabled group: ``torso_0..5.pos``
+      (only when ``use_torso``), ``right_arm_0..6.pos``, ``left_arm_0..6.pos``.
+      The ``.pos`` suffix follows the LeRobot convention and is what
+      ``lerobot-rollout`` filters the policy state on.
+    * Gripper positions (normalised, 1.0 = open) for each enabled arm:
+      ``right_gripper_0.pos`` / ``left_gripper_0.pos``.
     * Optional ``<joint>.vel`` and ``<joint>.torque`` channels for the 20 body
       joints when ``use_velocity`` / ``use_torque`` are set.
     * One ``(H, W, 3)`` image per configured camera.
 
     Action features
     ---------------
-    In joint mode, joint positions (radians) for the enabled arms plus the
-    enabled grippers; the torso is observation-only and is never commanded.
+    In joint mode, joint positions (radians) for the enabled groups -- the
+    torso when ``use_torso`` is set, then the arms -- plus the enabled grippers.
     In EE mode (``action_mode="ee"``), end-effector poses
     (``<group>_ee.x/y/z/wx/wy/wz``) for each enabled group — including the
     torso when ``use_torso`` is set — plus the enabled grippers.
@@ -110,14 +112,25 @@ class Rby1(Robot):
 
     config_class = Rby1Config
     name = "rby1"
+    # hold() re-sends the last applied targets (base velocity zeroed), so
+    # lerobot's rollout can hold the robot in every action mode, including EE
+    # and mobile-base configs that the generic position hold rejects.
+    supports_command_hold = True
 
     def __init__(self, config: Rby1Config) -> None:
         super().__init__(config)
         self._config = config
+        # lerobot rollout (>= 0.7.0) only position-holds robots whose
+        # actions are all position targets; the EE and mobile-base modes are not.
+        self.supports_position_hold = (
+            config.action_mode == "joint" and not config.use_mobile_base
+        )
         self._robot = None
         self._model = None
         self._stream = None
         self._gripper: Rby1Gripper | None = None
+        self._q_lower: np.ndarray | None = None
+        self._q_upper: np.ndarray | None = None
         self._max_qdot: np.ndarray | None = None
         self._max_qddot: np.ndarray | None = None
         self._is_connected: bool = False
@@ -128,8 +141,17 @@ class Rby1(Robot):
         # EE mode: last commanded Cartesian targets (None = next command
         # resets the impedance reference) and nullspace arm targets.
         self._last_ee_targets: cb.CartesianTargets | None = None
-        self._null_right: np.ndarray = np.deg2rad(config.null_right_arm_deg)
-        self._null_left: np.ndarray = np.deg2rad(config.null_left_arm_deg)
+        # Measured interval between EE actions (see ee_auto_action_period).
+        self._ee_period = ActionPeriodEstimator(config.ee_action_period)
+        self._clock = time.monotonic
+        # The action send_action() last applied (as returned), for hold().
+        self._last_sent: dict[str, float] | None = None
+        self._null_right: np.ndarray = np.deg2rad(config.ee_null_right_arm_deg)
+        self._null_left: np.ndarray = np.deg2rad(config.ee_null_left_arm_deg)
+        # Profile: reference loaded from profile_in, and functions that undo
+        # session-only core parameter changes on disconnect.
+        self._reference_profile: dict[str, Any] | None = None
+        self._restore_fns: list[Any] = []
         # EE mode: dynamics model + FK state for end-effector observations.
         self._dyn_robot: Any = None
         self._fk_state: Any = None
@@ -176,15 +198,21 @@ class Rby1(Robot):
             if self._config.use_left_arm:
                 names += LEFT_EE_NAMES
             return {name: float for name in names}
-        # Joint mode: torso is observation-only and is intentionally excluded.
+        # Joint mode: same order as the observation (torso, right arm, left arm).
+        if self._config.use_torso:
+            names += TORSO_NAMES
         if self._config.use_right_arm:
             names += RIGHT_ARM_NAMES
         if self._config.use_left_arm:
             names += LEFT_ARM_NAMES
-        return {name: float for name in names}
+        return {f"{name}{POS_SUFFIX}": float for name in names}
 
     @property
-    def _obs_ft(self) -> dict[str, type]:
+    def _obs_joint_names(self) -> list[str]:
+        """Bare joint names behind the observation channels.
+
+        The ``.pos`` / ``.vel`` / ``.torque`` keys are all built from this list.
+        """
         names: list[str] = []
         if self._config.use_torso:
             names += TORSO_NAMES
@@ -192,7 +220,11 @@ class Rby1(Robot):
             names += RIGHT_ARM_NAMES
         if self._config.use_left_arm:
             names += LEFT_ARM_NAMES
-        return {name: float for name in names}
+        return names
+
+    @property
+    def _obs_ft(self) -> dict[str, type]:
+        return {f"{name}{POS_SUFFIX}": float for name in self._obs_joint_names}
 
     @property
     def _gripper_ft(self) -> dict[str, type]:
@@ -203,7 +235,7 @@ class Rby1(Robot):
             names.append("right_gripper_0")
         if self._config.use_left_arm:
             names.append("left_gripper_0")
-        return {name: float for name in names}
+        return {f"{name}{POS_SUFFIX}": float for name in names}
 
     @property
     def _base_ft(self) -> dict[str, type]:
@@ -241,10 +273,10 @@ class Rby1(Robot):
     def observation_features(self) -> dict[str, Any]:
         features: dict[str, Any] = {**self._obs_ft, **self._gripper_ft}
         if self._config.use_velocity:
-            for name in self._obs_ft:
+            for name in self._obs_joint_names:
                 features[f"{name}.vel"] = float
         if self._config.use_torque:
-            for name in self._obs_ft:
+            for name in self._obs_joint_names:
                 features[f"{name}.torque"] = float
         features.update(self._ee_obs_ft)
         features.update(self._cameras_ft)
@@ -269,6 +301,14 @@ class Rby1(Robot):
 
         logger.info(f"Connecting to RB-Y1 at {self._config.address} ...")
 
+        if self._config.use_torque:
+            logger.warning(
+                "use_torque=True: lerobot-rollout keeps only .pos / .vel state "
+                "features, so the .torque channels recorded here are dropped at "
+                "rollout time and a policy trained on this dataset will see a "
+                "different state dimension."
+            )
+
         # 0. Resolve the model and firmware version. When either is "auto" this
         #    probes the robot via rby1-sdk; the version selects the ready pose.
         self._resolved_model, self._resolved_version = model_probe.resolve_model_version(
@@ -283,11 +323,15 @@ class Rby1(Robot):
             self._ready_left,
             self._ready_head,
         ) = ready_pose_for_version(self._resolved_version)
-        # Optional ready pose override from the config (degrees).
+        if self._resolved_model not in ("a", "m"):
+            raise RuntimeError(
+                f"RB-Y1 model '{self._resolved_model}' is not supported (only Model A and M)."
+            )
+        # cai lab: optional ready pose override from the config (degrees).
         if self._config.ready_body_deg is not None:
             self._ready_body = np.deg2rad(np.asarray(self._config.ready_body_deg, dtype=np.float64))
-            self._ready_right = self._ready_body[_RIGHT_ARM_BODY_SLICE].copy()
-            self._ready_left = self._ready_body[_LEFT_ARM_BODY_SLICE].copy()
+            self._ready_right = self._ready_body[TORSO_DOF:TORSO_DOF + ARM_DOF].copy()
+            self._ready_left = self._ready_body[TORSO_DOF + ARM_DOF:TORSO_DOF + 2 * ARM_DOF].copy()
             logger.info(f"Ready pose override (deg): {list(self._config.ready_body_deg)}")
         if self._config.ready_head_deg is not None:
             self._ready_head = np.deg2rad(np.asarray(self._config.ready_head_deg, dtype=np.float64))
@@ -296,154 +340,173 @@ class Rby1(Robot):
             f"version='{self._resolved_version}'."
         )
 
-        # 1. Create and connect.
-        self._robot = rby.create_robot(self._config.address, self._resolved_model)
-        if not self._robot.connect():
-            raise ConnectionError(
-                f"Failed to connect to RB-Y1 at {self._config.address}."
+        # 0b. Compare against the reference profile before touching the robot:
+        #     feature / firmware-version mismatches fail here; with
+        #     profile_mode="apply" the behaviour settings are adopted.
+        self._check_reference_config()
+
+        # Any failure part-way (e.g. the gripper ping) rolls back what was
+        # already set up: control manager, tool-flange power, stream, cameras.
+        try:
+            # 1. Create and connect.
+            self._robot = rby.create_robot(self._config.address, self._resolved_model)
+            if not self._robot.connect():
+                raise ConnectionError(
+                    f"Failed to connect to RB-Y1 at {self._config.address}."
+                )
+
+            # 2. Power and servo on.
+            if not self._robot.is_power_on(".*"):
+                if not self._robot.power_on(".*"):
+                    raise RuntimeError("Failed to power on RB-Y1 actuators.")
+            if not self._robot.is_servo_on(".*"):
+                if not self._robot.servo_on(".*"):
+                    raise RuntimeError("Failed to servo on RB-Y1 motors.")
+
+            # 3. Clear faults and enable the control manager.
+            cm_state = self._robot.get_control_manager_state()
+            if cm_state.state in (
+                rby.ControlManagerState.State.MajorFault,
+                rby.ControlManagerState.State.MinorFault,
+            ):
+                logger.warning(f"Clearing RB-Y1 control manager fault (state={cm_state.state}) ...")
+                if not self._robot.reset_fault_control_manager():
+                    logger.warning("reset_fault_control_manager() returned False.")
+            # EE mode runs the Cartesian impedance solver at teleop speeds and
+            # needs the unlimited mode (as the VR teleoperator previously used).
+            self._robot.enable_control_manager(
+                unlimited_mode_enabled=(self._config.action_mode == "ee")
             )
+            cm_state = self._robot.get_control_manager_state()
+            if cm_state.state != rby.ControlManagerState.State.Enabled:
+                raise RuntimeError(
+                    "RB-Y1 control manager is not Enabled after enable_control_manager() "
+                    f"(state={cm_state.state}); check the robot's fault log."
+                )
 
-        # 2. Power and servo on.
-        if not self._robot.is_power_on(".*"):
-            if not self._robot.power_on(".*"):
-                raise RuntimeError("Failed to power on RB-Y1 actuators.")
-        if not self._robot.is_servo_on(".*"):
-            if not self._robot.servo_on(".*"):
-                raise RuntimeError("Failed to servo on RB-Y1 motors.")
-
-        # 3. Clear faults and enable the control manager.
-        cm_state = self._robot.get_control_manager_state()
-        if cm_state.state in (
-            rby.ControlManagerState.State.MajorFault,
-            rby.ControlManagerState.State.MinorFault,
-        ):
-            logger.warning("Clearing RB-Y1 control manager fault ...")
-            self._robot.reset_fault_control_manager()
-        # EE mode runs the Cartesian impedance solver at teleop speeds and
-        # needs the unlimited mode (as the VR teleoperator previously used).
-        self._robot.enable_control_manager(
-            unlimited_mode_enabled=(self._config.action_mode == "ee")
-        )
-
-        # 4. Cache the model (joint index arrays) and URDF velocity / acceleration
-        #    limits from the dynamics model.
-        self._model = self._robot.model()
-        dyn_model = self._robot.get_dynamics()
-        dyn_state = dyn_model.make_state([], self._model.robot_joint_names)
-        self._max_qdot = dyn_model.get_limit_qdot_upper(dyn_state)
-        self._max_qddot = dyn_model.get_limit_qddot_upper(dyn_state)
-        # The wrist (last arm joint) needs extra velocity headroom in impedance mode.
-        if self._config.use_impedance:
-            scale = self._config.wrist_velocity_limit_scale
-            self._max_qdot[self._model.right_arm_idx[-1]] *= scale
-            self._max_qdot[self._model.left_arm_idx[-1]] *= scale
-        logger.info(
-            f"URDF limits loaded: max_qdot range=[{self._max_qdot.min():.2f}, "
-            f"{self._max_qdot.max():.2f}] rad/s, max_qddot range=["
-            f"{self._max_qddot.min():.2f}, {self._max_qddot.max():.2f}] rad/s^2 "
-            f"(acc scale={self._config.acceleration_limit_scale}x)"
-        )
-
-        # 4b. In EE mode, prepare a forward-kinematics state so the observation
-        #     can report the end-effector pose of each group.
-        if self._config.action_mode == "ee":
-            self._dyn_robot = dyn_model
-            self._fk_state = dyn_model.make_state(
-                _FK_LINKS, self._model.robot_joint_names
-            )
-
-        # 5. Open the command stream (priority=1). This stream owns the arms,
-        #    the gripper and the mobile base for both teleoperation (the
-        #    teleoperator only produces actions) and replay / policy inference.
-        self._stream = self._robot.create_command_stream(priority=1)
-        self._last_ee_targets = None
-
-        # 6. Power the tool flanges and home the Dynamixel grippers.
-        if self._config.use_gripper:
-            self._robot.set_tool_flange_output_voltage("right", 12)
-            self._robot.set_tool_flange_output_voltage("left", 12)
-            time.sleep(0.5)  # allow the capacitors to stabilise
-            self._gripper = Rby1Gripper()
-            self._gripper.connect()
-        else:
+            # 4. Cache the model (joint index arrays) and the URDF position /
+            #    velocity / acceleration limits from the dynamics model.
+            self._model = self._robot.model()
+            dyn_model = self._robot.get_dynamics()
+            dyn_state = dyn_model.make_state([], self._model.robot_joint_names)
+            self._q_lower = np.asarray(dyn_model.get_limit_q_lower(dyn_state), dtype=np.float64)
+            self._q_upper = np.asarray(dyn_model.get_limit_q_upper(dyn_state), dtype=np.float64)
+            self._max_qdot = dyn_model.get_limit_qdot_upper(dyn_state)
+            self._max_qddot = dyn_model.get_limit_qddot_upper(dyn_state)
+            # The wrist (last arm joint) needs extra velocity headroom in impedance mode.
+            if self._config.use_joint_impedance:
+                scale = self._config.joint_impedance_wrist_velocity_limit_scale
+                self._max_qdot[self._model.right_arm_idx[-1]] *= scale
+                self._max_qdot[self._model.left_arm_idx[-1]] *= scale
             logger.info(
-                "Gripper disabled (use_gripper=False) - skipping flange power and gripper init."
+                f"URDF limits loaded: max_qdot range=[{self._max_qdot.min():.2f}, "
+                f"{self._max_qdot.max():.2f}] rad/s, max_qddot range=["
+                f"{self._max_qddot.min():.2f}, {self._max_qddot.max():.2f}] rad/s^2 "
+                f"(acc scale={self._config.joint_acceleration_limit_scale}x)"
             )
 
-        # 7. Connect cameras.
-        for cam in self.cameras.values():
-            cam.connect()
+            # 4b. In EE mode, prepare a forward-kinematics state so the observation
+            #     can report the end-effector pose of each group.
+            if self._config.action_mode == "ee":
+                self._dyn_robot = dyn_model
+                self._fk_state = dyn_model.make_state(
+                    _FK_LINKS, self._model.robot_joint_names
+                )
 
-        self._is_connected = True
-        self.configure()
-        logger.info(f"{self} connected.")
+            # 5. Open the command stream (priority=1). This stream owns the arms,
+            #    the gripper and the mobile base for both teleoperation (the
+            #    teleoperator only produces actions) and replay / policy inference.
+            self._stream = self._robot.create_command_stream(priority=1)
+            self._last_ee_targets = None
 
-        # 8. Move to the ready pose before inference begins.
-        if self._config.move_to_ready_on_connect:
-            self.move_to_ready_pose(minimum_time=self._config.ready_min_time)
+            # 6. Power the tool flanges and home the Dynamixel grippers.
+            if self._config.use_gripper:
+                self._robot.set_tool_flange_output_voltage("right", 12)
+                self._robot.set_tool_flange_output_voltage("left", 12)
+                time.sleep(0.5)  # allow the capacitors to stabilise
+                self._gripper = Rby1Gripper()
+                self._gripper.connect()
+            else:
+                logger.info(
+                    "Gripper disabled (use_gripper=False) - skipping flange power and gripper init."
+                )
+
+            # 7. Connect cameras.
+            for cam in self.cameras.values():
+                cam.connect()
+
+            self._is_connected = True
+            self.configure()
+            self._snapshot_profile()
+            logger.info(f"{self} connected.")
+
+            # 8. Move to the ready pose before inference begins.
+            if self._config.move_to_ready_on_connect:
+                self.move_to_ready_pose(minimum_time=self._config.ready_min_time)
+        except BaseException:
+            logger.error("RB-Y1 connect failed; releasing what was set up.")
+            self._teardown()
+            raise
 
     def disconnect(self) -> None:
         if not self.is_connected:
             return
+        self._teardown()
+        logger.info(f"{self} disconnected.")
+
+    def _teardown(self) -> None:
+        """Release everything connect() set up; each step is best-effort so one
+        failure does not leave the control manager enabled or the flanges on."""
+
+        def attempt(step: str, fn) -> None:
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"RB-Y1 disconnect: {step} failed: {exc}")
 
         if self._gripper is not None:
-            self._gripper.disconnect()
+            attempt("gripper disconnect", self._gripper.disconnect)
             self._gripper = None
 
         for cam in self.cameras.values():
-            cam.disconnect()
+            if cam.is_connected:
+                attempt(f"camera {cam} disconnect", cam.disconnect)
+
+        # Undo session-only core parameter changes (profile apply, cutoff).
+        for restore in reversed(self._restore_fns):
+            attempt("restore core parameters", restore)
+        self._restore_fns = []
 
         if self._robot is not None:
-            self._robot.disable_control_manager()
+            # Cancel the command stream before disabling the control manager;
+            # disabling with a live stream leaves the manager in a fault state
+            # that the next session then has to clear.
+            if self._stream is not None:
+                attempt("cancel command stream", self._stream.cancel)
+            attempt("disable control manager", self._robot.disable_control_manager)
             if self._config.use_gripper:
-                self._robot.set_tool_flange_output_voltage("right", 0)
-                self._robot.set_tool_flange_output_voltage("left", 0)
-            self._robot.disconnect()
+                for side in ("right", "left"):
+                    attempt(
+                        f"{side} tool-flange power off",
+                        lambda side=side: self._robot.set_tool_flange_output_voltage(side, 0),
+                    )
+            attempt("robot disconnect", self._robot.disconnect)
             self._robot = None
 
         self._model = None
         self._stream = None
+        self._q_lower = None
+        self._q_upper = None
         self._max_qdot = None
         self._max_qddot = None
         self._is_connected = False
         self._action_start_time = None
         self._last_ee_targets = None
+        self._last_sent = None
         self._dyn_robot = None
         self._fk_state = None
         self._resolved_model = None
         self._resolved_version = None
-        logger.info(f"{self} disconnected.")
-
-    # ------------------------------------------------------------------ #
-    #  Calibration / configuration                                         #
-    # ------------------------------------------------------------------ #
-
-    def calibrate(self) -> None:
-        # RB-Y1 uses absolute encoders; no software calibration needed.
-        pass
-
-    def configure(self) -> None:
-        if not self.is_connected:
-            raise DeviceNotConnectedError(f"{self} is not connected.")
-        # Low-pass filter on joint position commands to reduce jitter.
-        self._robot.set_parameter("joint_position_command.cutoff_frequency", "5")
-        logger.info("RB-Y1 configured: cutoff_frequency=5 Hz.")
-
-    def reset(self) -> None:
-        """Return the enabled arms to the ready pose between record episodes.
-
-        Called by ``lerobot-record``; mirrors ``unitree_g1.reset()``.  Arms whose
-        ``reset_*_arm_on_record`` flag is False keep their current position.
-        """
-        if (
-            not self._config.reset_right_arm_on_record
-            and not self._config.reset_left_arm_on_record
-        ):
-            logger.info("Record reset disabled for both arms; keeping current robot pose.")
-            return
-
-        body_position, head_position = self._build_record_reset_targets()
-        self.move_to_ready_pose(body_position=body_position, head_position=head_position)
 
     def move_to_ready_pose(
         self,
@@ -483,8 +546,7 @@ class Rby1(Robot):
                 time.sleep(1.0)
 
             if not self._robot.wait_for_control_ready(1000):
-                logger.error("wait_for_control_ready timed out - skipping ready pose motion.")
-                return
+                raise RuntimeError("wait_for_control_ready timed out")
 
             target_body = (
                 self._ready_body if body_position is None
@@ -506,34 +568,104 @@ class Rby1(Robot):
             # robot likely moved away from the previously commanded target).
             self._stream = self._robot.create_command_stream(priority=1)
             self._last_ee_targets = None
+            self._last_sent = None
+            # Re-arm the startup ramp: the next teleop/policy target can be far
+            # from the ready pose.
+            self._action_start_time = None
         except Exception as exc:
-            logger.error(f"move_to_ready_pose error: {exc}")
+            # Callers (connect, scripts) must not carry on as if the robot were
+            # at the ready pose.
+            raise RuntimeError(f"RB-Y1 move_to_ready_pose failed: {exc}") from exc
 
-    def _build_record_reset_targets(self) -> tuple[np.ndarray, np.ndarray]:
-        """Build (body, head) reset targets from the current state.
+    # ------------------------------------------------------------------ #
+    #  Calibration / configuration                                         #
+    # ------------------------------------------------------------------ #
 
-        Enabled arms are overwritten with the ready pose; disabled arms and the
-        torso keep their measured positions.
-        """
-        state = self._robot.get_state()
-        position = np.asarray(state.position, dtype=np.float64)
-        model = self._model
+    def calibrate(self) -> None:
+        # RB-Y1 uses absolute encoders; no software calibration needed.
+        pass
 
-        body_position = np.concatenate(
-            [
-                position[model.torso_idx],
-                position[model.right_arm_idx],
-                position[model.left_arm_idx],
+    def configure(self) -> None:
+        if not self.is_connected:
+            raise DeviceNotConnectedError(f"{self} is not connected.")
+        # Low-pass filter on joint position commands to reduce jitter. Set for
+        # this session only (write_db=False) and restored on disconnect, so the
+        # robot's stored value is left alone.
+        name = "joint_position_command.cutoff_frequency"
+        cutoff = float(self._config.joint_position_cutoff_frequency)
+        previous = self._robot.get_parameter(name)
+        if self._robot.set_parameter(name, json.dumps(cutoff), write_db=False):
+            self._restore_fns.append(
+                lambda: self._robot.set_parameter(name, previous, write_db=False)
+            )
+            logger.info(f"RB-Y1 configured: {name}={cutoff:g} Hz (was {previous}).")
+        else:
+            logger.warning(f"RB-Y1 rejected {name}={cutoff:g}.")
+
+    # ------------------------------------------------------------------ #
+    #  Robot profile                                                       #
+    # ------------------------------------------------------------------ #
+
+    def _check_reference_config(self) -> None:
+        """Compare the config with profile_in before connecting (feature errors fail)."""
+        cfg = self._config
+        self._reference_profile = None
+        if not cfg.profile_in or cfg.profile_mode == "off":
+            return
+        path = rprofile.resolve_profile_source(cfg.profile_in)
+        ref = rprofile.load_profile(path)
+        self._reference_profile = ref
+        current = rprofile.build_profile(
+            cfg,
+            robot={"model": self._resolved_model, "version": self._resolved_version},
+            version=self._resolved_version,
+        )
+        diffs = [
+            d for d in rprofile.diff_profiles(ref, current)
+            if d.key.startswith(("robot_config", "robot.model", "robot.version"))
+        ]
+        errors = [d for d in diffs if d.severity == rprofile.ERROR]
+        if errors:
+            raise ValueError(
+                f"RB-Y1 config does not match the profile {path} (the policy's observation/"
+                f"action layout or joint meaning would differ):\n{rprofile.format_diffs(errors)}"
+            )
+        if cfg.profile_mode == "apply":
+            changed = rprofile.apply_robot_config(cfg, ref)
+            if changed:
+                logger.warning(f"profile apply: config fields taken from {path}: {', '.join(changed)}")
+                self._null_right = np.deg2rad(cfg.ee_null_right_arm_deg)
+                self._null_left = np.deg2rad(cfg.ee_null_left_arm_deg)
+                self._ee_period = ActionPeriodEstimator(cfg.ee_action_period)
+        elif diffs:
+            logger.warning(f"RB-Y1 config differs from the profile {path}:\n{rprofile.format_diffs(diffs)}")
+
+    def _snapshot_profile(self) -> None:
+        """Compare the live robot with profile_in, apply core parameters, write profile_out."""
+        cfg = self._config
+        live_params = rprofile.read_core_parameters(self._robot)
+        ref = self._reference_profile
+        if ref is not None and cfg.profile_mode == "apply":
+            self._restore_fns.append(rprofile.apply_core_parameters(self._robot, ref, live_params))
+            live_params = rprofile.read_core_parameters(self._robot)
+        current = rprofile.build_profile(
+            cfg,
+            robot=rprofile.read_robot_section(self._robot, self._resolved_model, self._resolved_version),
+            core_parameters=live_params,
+            version=self._resolved_version,
+        )
+        if ref is not None:
+            diffs = [
+                d for d in rprofile.diff_profiles(ref, current)
+                if not d.key.startswith("robot_config")
             ]
-        ).copy()
-        head_position = np.asarray(position[model.head_idx], dtype=np.float64).copy()
-
-        if self._config.reset_right_arm_on_record:
-            body_position[_RIGHT_ARM_BODY_SLICE] = self._ready_right
-        if self._config.reset_left_arm_on_record:
-            body_position[_LEFT_ARM_BODY_SLICE] = self._ready_left
-
-        return body_position, head_position
+            if diffs:
+                logger.warning(f"RB-Y1 robot differs from the reference profile:\n{rprofile.format_diffs(diffs)}")
+            else:
+                logger.info("RB-Y1 robot matches the reference profile.")
+        out = cfg.profile_out or rprofile.default_profile_path()
+        written = rprofile.write_profile(out, current, force=cfg.profile_force)
+        logger.info(f"RB-Y1 profile written to {written}.")
 
     # ------------------------------------------------------------------ #
     #  Observation                                                         #
@@ -548,7 +680,7 @@ class Rby1(Robot):
         obs: dict[str, Any] = {}
 
         # Joint positions (and optional velocities / torques) per enabled group.
-        self._read_group(obs, state.position, model, "")
+        self._read_group(obs, state.position, model, POS_SUFFIX)
         if self._config.use_velocity:
             self._read_group(obs, state.velocity, model, ".vel")
         if self._config.use_torque:
@@ -561,9 +693,10 @@ class Rby1(Robot):
         if self._config.use_gripper and self._gripper is not None:
             gripper_pos = self._gripper.get_positions()  # [right, left], 0=open 1=closed
             if self._config.use_right_arm:
-                obs["right_gripper_0"] = 1.0 - float(gripper_pos[0])
+                obs[f"right_gripper_0{POS_SUFFIX}"] = 1.0 - float(gripper_pos[0])
             if self._config.use_left_arm:
-                obs["left_gripper_0"] = 1.0 - float(gripper_pos[1])
+                obs[f"left_gripper_0{POS_SUFFIX}"] = 1.0 - float(gripper_pos[1])
+
         # Cameras.
         for cam_key, cam in self.cameras.items():
             obs[cam_key] = cam.async_read()
@@ -576,12 +709,13 @@ class Rby1(Robot):
         This lightweight API is used to seed high-rate trajectory
         post-processing. Arm values are radians. Grippers are intentionally
         omitted because their serial-bus read would block the command loop.
+        Keys match ``action_features`` (``right_arm_0.pos``, ...).
         """
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
         state = self._robot.get_state()
         measured: dict[str, float] = {}
-        self._read_group(measured, state.position, self._model, "")
+        self._read_group(measured, state.position, self._model, POS_SUFFIX)
         return measured
 
     def _read_group(
@@ -589,8 +723,8 @@ class Rby1(Robot):
     ) -> None:
         """Copy the enabled torso / arm joints of ``values`` into ``obs``.
 
-        ``suffix`` is appended to each key (``""`` for positions, ``".vel"`` /
-        ``".torque"`` for the optional channels).
+        ``suffix`` is appended to each key (``".pos"`` for positions, ``".vel"``
+        / ``".torque"`` for the optional channels).
         """
         if self._config.use_torso:
             torso = values[model.torso_idx]
@@ -645,15 +779,61 @@ class Rby1(Robot):
         except ImportError as e:
             raise ImportError("rby1_sdk is required.") from e
 
+        try:
+            sent = self._dispatch_action(rby, action)
+        except RuntimeError as e:
+            if "expired" not in str(e).lower():
+                raise
+            # The stream expires when the command it carries has ended on the
+            # robot, e.g. the base velocity command finished after its short
+            # hold time during a stall in the action stream. Retry once on a
+            # fresh stream; a second failure is fatal.
+            logger.warning(f"Command stream expired ({e}); re-creating it and retrying once.")
+            self._stream = self._robot.create_command_stream(priority=1)
+            self._last_ee_targets = None  # force a reference reset on the retry
+            sent = self._dispatch_action(rby, action)
+        sent.update(self._send_gripper_action(action))
+        if self._config.use_mobile_base:
+            linear, angular = self._base_velocity_from_action(action)
+            sent.update({"x.vel": float(linear[0]), "y.vel": float(linear[1]), "theta.vel": angular})
+        self._last_sent = dict(sent)
+        return sent
+
+    def hold(self) -> None:
+        """Keep the last commanded pose and stop the base (lerobot command hold).
+
+        Called by lerobot's rollout when no fresh action is available (remote
+        inference starvation, RTC hold). Re-sends the targets ``send_action``
+        last applied -- joint ``.pos`` / gripper targets, or the EE poses --
+        with every base velocity set to zero. Before the first action the
+        current joint positions are used, so the robot holds where it is.
+        """
+        if not self.is_connected:
+            raise DeviceNotConnectedError(f"{self} is not connected.")
+        if self._last_sent is None:
+            # No action yet: hold the measured pose. The observation carries
+            # the joint .pos keys and, in EE mode, the FK end-effector poses
+            # under the same keys as the actions.
+            obs = self.get_observation()
+            target = {k: float(obs[k]) for k in self.action_features if k in obs}
+        else:
+            target = dict(self._last_sent)
+        for key in BASE_VEL_NAMES:
+            if key in self.action_features:
+                target[key] = 0.0
+        self.send_action(target)
+
+    def _dispatch_action(self, rby: Any, action: dict[str, Any]) -> dict[str, float]:
         if self._config.action_mode == "ee":
             self._send_ee_action(rby, action)
-        else:
-            self._send_joint_action(rby, action)
-        self._send_gripper_action(action)
-        return action
+            return {key: action[key] for key in self._motors_ft}
+        return self._send_joint_action(rby, action)
 
-    def _send_joint_action(self, rby: Any, action: dict[str, Any]) -> None:
-        """Execute a joint-position action (``action_mode="joint"``)."""
+    def _send_joint_action(self, rby: Any, action: dict[str, Any]) -> dict[str, float]:
+        """Execute a joint-position action (``action_mode="joint"``).
+
+        Returns the joint targets actually commanded (clipped to the robot's joint limits).
+        """
         # Start the startup ramp on the first command (after connect() and the
         # ready-pose motion are complete).
         now = time.monotonic()
@@ -661,27 +841,31 @@ class Rby1(Robot):
             self._action_start_time = now
             logger.info(
                 f"Startup ramp started: minimum_time decreases from "
-                f"{self._config.startup_min_time:.2f}s -> "
-                f"{self._config.normal_min_time:.2f}s over "
-                f"{self._config.startup_ramp_duration:.1f}s."
+                f"{self._config.joint_startup_min_time:.2f}s -> "
+                f"{self._config.joint_min_time:.2f}s over "
+                f"{self._config.joint_startup_ramp_duration:.1f}s."
             )
         minimum_time = self._ramp_minimum_time(now)
 
-        if self._config.use_impedance:
+        if self._config.use_joint_impedance:
             logger.debug(
-                f"[impedance] stiffness={self._config.impedance_stiffness}, "
-                f"torque_limit={self._config.impedance_torque_limit}, "
-                f"damping={self._config.impedance_damping_ratio}"
+                f"[impedance] arm stiffness={self._config.joint_impedance_arm_stiffness}, "
+                f"torque_limit={self._config.joint_impedance_arm_torque_limit}, "
+                f"torso stiffness={self._config.joint_impedance_torso_stiffness}, "
+                f"torque_limit={self._config.joint_impedance_torso_torque_limit}, "
+                f"damping={self._config.joint_impedance_damping_ratio}"
             )
 
-        # Compose the per-tick command: enabled arms (held limbs are omitted)
+        # Compose the per-tick command: enabled groups (held limbs are omitted)
         # plus the optional mobile-base velocity. Both ride the same priority-1
         # stream so they are applied atomically.
-        body, has_body = cb.build_body_command(
+        body, has_body, sent = cb.build_body_command(
             rby,
             self._config,
             action,
             self._model,
+            self._q_lower,
+            self._q_upper,
             self._max_qdot,
             self._max_qddot,
             minimum_time,
@@ -690,36 +874,13 @@ class Rby1(Robot):
         if has_body:
             cbc.set_body_command(body)
         if self._config.use_mobile_base:
-            linear, angular = self._base_velocity_from_action(action)
-            cbc.set_mobility_command(
-                cb.build_mobility_command(rby, linear, angular, minimum_time)
-            )
-        self._stream_send(rby.RobotCommandBuilder().set_command(cbc))
-
-    def _stream_send(self, command_builder: Any) -> None:
-        """Send on the priority-1 command stream, re-opening it if the
-        controller has expired it.
-
-        The RB-Y1 controller closes a command stream that sat idle (for
-        example after a long AI-pause hold); the next ``send_command`` then
-        raises ``RuntimeError("This command stream is expired")`` and the
-        client used to die on resume. Re-create the stream once and resend.
-        The EE reference is reset so the next Cartesian command re-anchors
-        to the robot's actual state.
-        """
-        if self._stream is None:
-            logger.warning("Command stream missing; opening a new one.")
-            self._stream = self._robot.create_command_stream(priority=1)
-            self._last_ee_targets = None
-        try:
-            self._stream.send_command(command_builder)
-        except RuntimeError as exc:
-            if "expired" not in str(exc).lower():
-                raise
-            logger.warning(f"Command stream expired ({exc}); re-opening it and resending once.")
-            self._stream = self._robot.create_command_stream(priority=1)
-            self._last_ee_targets = None
-            self._stream.send_command(command_builder)
+            # The base does not follow the arm startup ramp: a stop must take
+            # effect at once, not after up to joint_startup_min_time.
+            cbc.set_mobility_command(self._mobility_command(rby, action, self._config.joint_min_time))
+        self._stream.send_command(
+            rby.RobotCommandBuilder().set_command(cbc)
+        )
+        return sent
 
     def _send_ee_action(self, rby: Any, action: dict[str, Any]) -> None:
         """Execute an end-effector pose action (``action_mode="ee"``).
@@ -739,6 +900,14 @@ class Rby1(Robot):
             left_arm=cb.pose_from_action(action, "left_ee")
             if cfg.use_left_arm else np.eye(4),
         )
+        # minimum_time follows the rate the actions really arrive at. A new
+        # stream or a ready-pose motion (no previous target) starts over from
+        # the configured period.
+        if self._last_ee_targets is None:
+            self._ee_period.reset()
+        period = self._ee_period.update(self._clock())
+        if not cfg.ee_auto_action_period:
+            period = cfg.ee_action_period
         reset = self._detect_ee_reset(targets)
         if reset.any:
             logger.info(
@@ -746,21 +915,17 @@ class Rby1(Robot):
                 f"right={reset.right_arm}, left={reset.left_arm})."
             )
 
-        if cfg.ee_whole_body:
-            body = cb.build_whole_body_command(rby, cfg, targets, reset)
-        else:
-            body = cb.build_per_component_command(
-                rby, cfg, targets, reset, self._null_right, self._null_left
-            )
+        body = cb.build_ee_command(
+            rby, cfg, targets, reset, self._null_right, self._null_left, period
+        )
         cbc = rby.ComponentBasedCommandBuilder().set_body_command(body)
         if cfg.use_mobile_base:
-            linear, angular = self._base_velocity_from_action(action)
             cbc.set_mobility_command(
-                cb.build_mobility_command(
-                    rby, linear, angular, cfg.ee_dt * cfg.min_time_factor_wb
-                )
+                self._mobility_command(rby, action, cfg.joint_min_time)
             )
-        self._stream_send(rby.RobotCommandBuilder().set_command(cbc))
+        self._stream.send_command(
+            rby.RobotCommandBuilder().set_command(cbc)
+        )
         self._last_ee_targets = targets
 
     def _detect_ee_reset(self, targets: cb.CartesianTargets) -> cb.ResetFlags:
@@ -792,36 +957,55 @@ class Rby1(Robot):
             or angle > cfg.ee_reset_rotation_threshold
         )
 
-    def _send_gripper_action(self, action: dict[str, Any]) -> None:
+    def _send_gripper_action(self, action: dict[str, Any]) -> dict[str, float]:
         """Drive the Dynamixel grippers from the action dict.
 
         Action uses the dataset convention (1=open, 0=closed);
         Rby1Gripper.set_positions() expects the hardware convention
-        (0=open, 1=closed).
+        (0=open, 1=closed). A gripper whose key is missing from the action
+        holds its current position. Returns the commanded targets in the
+        dataset convention, keyed like ``action_features``.
         """
         if not self._config.use_gripper or self._gripper is None:
-            return
-        current_gripper = self._gripper.get_positions()
-        gripper_target = np.array(
-            [
-                1.0 - action.get("right_gripper_0", 1.0)
-                if self._config.use_right_arm
-                else current_gripper[0],
-                1.0 - action.get("left_gripper_0", 1.0)
-                if self._config.use_left_arm
-                else current_gripper[1],
-            ]
-        )
+            return {}
+        current_gripper = np.asarray(self._gripper.get_positions(), dtype=np.float64)
+        gripper_target = current_gripper.copy()
+        sent: dict[str, float] = {}
+        for idx, (side, enabled) in enumerate(
+            (("right", self._config.use_right_arm), ("left", self._config.use_left_arm))
+        ):
+            if not enabled:
+                continue
+            key = f"{side}_gripper_0{POS_SUFFIX}"
+            if key in action:
+                gripper_target[idx] = 1.0 - float(action[key])
+            sent[key] = float(1.0 - gripper_target[idx])
         self._gripper.set_positions(gripper_target)
+        return sent
 
-    @staticmethod
-    def _base_velocity_from_action(action: dict[str, Any]) -> tuple[np.ndarray, float]:
-        """Extract the SE2 base command (linear xy, yaw rate) from an action."""
+    def _base_velocity_from_action(self, action: dict[str, Any]) -> tuple[np.ndarray, float]:
+        """SE2 base command (linear xy, yaw rate) from an action, clamped to the limits."""
+        cfg = self._config
         linear = np.array(
             [action.get("x.vel", 0.0), action.get("y.vel", 0.0)], dtype=np.float64
         )
-        angular = float(action.get("theta.vel", 0.0))
+        speed = float(np.linalg.norm(linear))
+        if speed > cfg.mobile_base_max_linear_velocity:
+            linear *= cfg.mobile_base_max_linear_velocity / speed
+        angular = float(
+            np.clip(
+                action.get("theta.vel", 0.0),
+                -cfg.mobile_base_max_angular_velocity,
+                cfg.mobile_base_max_angular_velocity,
+            )
+        )
         return linear, angular
+
+    def _mobility_command(self, rby: Any, action: dict[str, Any], minimum_time: float) -> Any:
+        linear, angular = self._base_velocity_from_action(action)
+        return cb.build_mobility_command(
+            rby, linear, angular, minimum_time, hold_time=self._config.mobile_base_hold_time
+        )
 
 
     def _ramp_minimum_time(self, now: float) -> float:
@@ -829,15 +1013,15 @@ class Rby1(Robot):
 
         A large per-command ``minimum_time`` slows the robot at the start of a
         session so it converges smoothly to the first target instead of snapping
-        to it.  Returns ``normal_min_time`` immediately when the ramp is disabled.
+        to it.  Returns ``joint_min_time`` immediately when the ramp is disabled.
         """
         cfg = self._config
-        if cfg.startup_ramp_duration <= 0.0:
-            return cfg.normal_min_time
+        if cfg.joint_startup_ramp_duration <= 0.0:
+            return cfg.joint_min_time
         elapsed = now - self._action_start_time
-        progress = min(elapsed / cfg.startup_ramp_duration, 1.0)
-        minimum_time = cfg.startup_min_time + progress * (
-            cfg.normal_min_time - cfg.startup_min_time
+        progress = min(elapsed / cfg.joint_startup_ramp_duration, 1.0)
+        minimum_time = cfg.joint_startup_min_time + progress * (
+            cfg.joint_min_time - cfg.joint_startup_min_time
         )
         logger.debug(
             f"[ramp] elapsed={elapsed:.2f}s progress={progress:.3f} "
