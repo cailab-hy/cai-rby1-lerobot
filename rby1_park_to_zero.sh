@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# RB-Y1: high park -> pose A -> W -> zero (BED-02 towel work, base 4 cm toward the desk, D = 0.313 m).
-# Starts from wherever the robot is on this route (high park, A, W) and goes on to the zero pose.
+# RB-Y1: park_old -> pose A -> W -> zero (BED-02 towel work, base 4 cm toward the desk, D = 0.313 m).
+# Starts from wherever the robot is on this route (park_old, A, W; also from the high park 'park') and goes on to the zero pose.
 # Uses ~/dx_bench_real/tools/move_joints.py (guarded joint move: desk/self-collision pre-check, hand-speed and
 # tracking watchdog, cancel on EMO / control manager change). Head and base are not commanded.
 # The zero pose is the resting pose used when nobody is at the robot.
@@ -10,10 +10,10 @@
 #         D=0.313 ./rby1_park_to_zero.sh    (base-to-desk-edge distance in m, default 0.313)
 set -euo pipefail
 
-ROUTE="park A W zero"      # order of the waypoints for this script
+ROUTE="park_old A W zero"      # order of the waypoints for this script
 ROOT="$HOME/dx_bench_real"
 PY="$HOME/miniforge3/envs/lerobot/bin/python"
-POSES="stage5/att3_prep/route_zero_W_A_parkgw.json"   # park = wrists at the grasp headings (R +90 / L -90), 2026-11-12; park_old = previous park
+POSES="stage5/att3_prep/route_zero_W_A_parkgw.json"   # park_old = start/end pose of the towel collection and of the SmolVLA client; park = high park with the wrists at the grasp headings (R +90 / L -90), 2026-11-12
 D="${D:-0.313}"
 TEMP_MAX="${TEMP_MAX:-60}"
 VMAX=0.15        # rad/s on every joint
@@ -37,7 +37,7 @@ best = min(d, key=d.get)
 print(best if d[best] < 0.03 else "unknown")
 EOF
 )
-if [ "$START" = "park_old" ]; then START="park"; echo "at the previous high park: same route down (park_old -> A checked)"; fi
+if [ "$START" = "park" ]; then START="park_old"; echo "at the high park (park): same route down (park -> A, pre-checked below)"; fi
 WPS=""; FOUND=0
 for wp in $ROUTE; do
   if [ "$FOUND" = 1 ]; then WPS="$WPS $wp"; fi

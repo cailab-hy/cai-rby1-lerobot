@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# RB-Y1: zero -> W -> pose A -> high park (BED-02 towel work, base 4 cm toward the desk, D = 0.313 m).
-# Starts from wherever the robot is on this route (zero, W, A) and goes on to the high park.
+# RB-Y1: zero -> W -> pose A -> park_old (BED-02 towel work, base 4 cm toward the desk, D = 0.313 m).
+# Starts from wherever the robot is on this route (zero, W, A) and goes on to park_old
+# (start pose of every towel collection run and of run_lerobot_robot_client_smolVLA_towel.sh).
 # Uses ~/dx_bench_real/tools/move_joints.py (guarded joint move: desk/self-collision pre-check, hand-speed and
 # tracking watchdog, cancel on EMO / control manager change). Head and base are not commanded.
-# The high park leans the torso forward: the ankle joint warms about 1 C/min there.
+# park_old leans the torso forward: the ankle joint warms about 1 C/min there.
 #
 # Before running: power + servo on, control manager enabled (Idle), EMO released, someone holding the E-stop.
 # Usage:  ./rby1_zero_to_park.sh            (asks for E-stop confirmation)
 #         D=0.313 ./rby1_zero_to_park.sh    (base-to-desk-edge distance in m, default 0.313)
 set -euo pipefail
 
-ROUTE="zero W A park"      # order of the waypoints for this script
+ROUTE="zero W A park_old"      # order of the waypoints for this script
 ROOT="$HOME/dx_bench_real"
 PY="$HOME/miniforge3/envs/lerobot/bin/python"
-POSES="stage5/att3_prep/route_zero_W_A_parkgw.json"   # park = wrists at the grasp headings (R +90 / L -90), 2026-11-12; park_old = previous park
+POSES="stage5/att3_prep/route_zero_W_A_parkgw.json"   # park_old = start/end pose of the towel collection and of the SmolVLA client; park = high park with the wrists at the grasp headings (R +90 / L -90), 2026-11-12
 D="${D:-0.313}"
 TEMP_MAX="${TEMP_MAX:-60}"
 VMAX=0.15        # rad/s on every joint
@@ -37,7 +38,7 @@ best = min(d, key=d.get)
 print(best if d[best] < 0.03 else "unknown")
 EOF
 )
-if [ "$START" = "park_old" ]; then START="A"; echo "at the previous high park: moving to the new one directly"; fi
+if [ "$START" = "park" ]; then START="A"; echo "at the high park (park): moving to park_old directly (wrist rotation, pre-checked below)"; fi
 WPS=""; FOUND=0
 for wp in $ROUTE; do
   if [ "$FOUND" = 1 ]; then WPS="$WPS $wp"; fi
