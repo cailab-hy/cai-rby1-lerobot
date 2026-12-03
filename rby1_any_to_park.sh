@@ -6,7 +6,11 @@
 #     1) straight to park_old   2) via A   3) via W, A   4) via zero, W, A
 # park_old = start pose of every towel collection run and of run_lerobot_robot_client_smolVLA_towel.sh.
 # Pre-check = ~/dx_bench_real/tools/move_joints.py DRY mode (desk model at distance D, self-collision, planned hand speed).
-# If no route passes, nothing moves: bring the arms to a clear pose by hand (teach / teleop) and run again.
+# If every route fails right at the start pose on the desk check (hands low over the desk, e.g. after a policy run),
+# both hands are first lifted straight up (dx_bench_real/s2r/lift_up.py: IK on the arms, gripper orientation kept, torso
+# fixed, fingertips never lower than at the start; 6 cm, then up to 2 x 3 cm more) and the route search is repeated.
+# The lift asks its own E-stop confirmation. Grippers are not opened (a towel in the hand stays there).
+# If still no route passes, nothing (more) moves: bring the arms to a clear pose by hand (teach / teleop) and run again.
 # The desk is the only obstacle in the model: objects on the desk or around the robot are NOT checked.
 # Head and base are not commanded. park_old leans the torso forward: the ankle joint warms about 1 C/min there.
 #
@@ -45,19 +49,57 @@ EOF
 if [ "$START" = "park_old" ]; then echo "already at park_old: nothing to do"; exit 0; fi
 echo "current pose: $START"
 
-echo "== 3/4 route search (pre-check only, nothing is sent)"
-ROUTE=""
-for c in "${CANDIDATES[@]}"; do
-  # a route through the pose the robot is already at is covered by a shorter candidate
-  case " $c " in *" $START "*) continue ;; esac
-  echo "-- candidate: current -> ${c// / -> }"
-  if OUT=$(DRY=1 VMAX=$VMAX DESK_MIN=$DESK_MIN "$PY" tools/move_joints.py "$POSES" "$D" $c 2>&1); then
-    echo "$OUT" | grep -E "pre-check|DONE"
-    ROUTE="$c"; break
-  else
-    echo "$OUT" | grep -E "pre-check|ABORT" | tail -2
+# Sets ROUTE to the first candidate whose pre-check passes. LOW_START=1 when every candidate failed at the start pose
+# itself (a=0.00) on the desk check: then no straight route can work and the hands have to go up first.
+search_route() {
+  ROUTE=""; LOW_START=1
+  for c in "${CANDIDATES[@]}"; do
+    # a route through the pose the robot is already at is covered by a shorter candidate
+    case " $c " in *" $START "*) continue ;; esac
+    echo "-- candidate: current -> ${c// / -> }"
+    if OUT=$(DRY=1 VMAX=$VMAX DESK_MIN=$DESK_MIN "$PY" tools/move_joints.py "$POSES" "$D" $c 2>&1); then
+      echo "$OUT" | grep -E "pre-check|DONE"
+      ROUTE="$c"; LOW_START=0; break
+    else
+      echo "$OUT" | grep -E "pre-check|ABORT" | tail -2
+      echo "$OUT" | grep -q "pre-check failed at a=0.00: desk" || LOW_START=0
+    fi
+  done
+}
+
+# lift_up.py <dz>: DRY=1 = checks only. Prints the fingertip gap to the desk before -> after.
+lift() {
+  local dz="$1" OUT
+  if ! OUT=$(DRY=1 "$PY" s2r/lift_up.py "$dz" 2>&1); then
+    echo "$OUT" | grep -E "tip gap|lowest|ABORT|position-only" || true; echo "lift pre-check failed: not moving"; exit 1
   fi
-done
+  [ "${2:-}" = "dry" ] && { echo "$OUT" | grep -E "tip gap|lowest|position-only"; return 0; }
+  if ! OUT=$("$PY" s2r/lift_up.py "$dz" 2>&1); then
+    echo "$OUT" | grep -E "^ok|ABORT|tip gap mm now" || true; echo "lift stopped: not moving further"; exit 1
+  fi
+  echo "$OUT" | grep -E "^ok|tip gap mm now" | cut -c1-160
+}
+
+echo "== 3/4 route search (pre-check only, nothing is sent)"
+search_route
+if [ -z "$ROUTE" ] && [ "$LOW_START" = 1 ]; then
+  echo
+  echo "== 3b lift: the hands are too low over the desk for any straight route -> lift both hands straight up first"
+  lift 0.06 dry
+  echo "Lift both hands 6 cm straight up (0.06 rad/s, gripper orientation kept, grippers stay as they are;"
+  echo "up to 2 x 3 cm more if the route search still refuses). The move to park_old is confirmed separately after this."
+  read -r -p "지금 로봇 옆에서 E-stop을 잡고 계신가요? 들어올리려면 y 입력 [y/N]: " ans
+  [ "$ans" = "y" ] || [ "$ans" = "Y" ] || { echo "cancelled: not moving"; exit 1; }
+  lift 0.06
+  for k in 1 2 3; do
+    echo "-- route search after the lift"
+    search_route
+    [ -n "$ROUTE" ] && break
+    [ "$LOW_START" = 1 ] && [ "$k" -lt 3 ] || break
+    echo "still too low for a straight route -> extra lift 3 cm ($k/2)"
+    lift 0.03
+  done
+fi
 if [ -z "$ROUTE" ]; then
   echo "no candidate route passed the pre-check: not moving. Move the arms to a clear pose (e.g. pose A or W) and run again."
   exit 1
