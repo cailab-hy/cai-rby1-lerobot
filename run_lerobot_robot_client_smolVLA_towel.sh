@@ -23,6 +23,13 @@
 # State/action: 17-D policy vector mapped onto the 22-joint robot (use_torso=true),
 # torso_0..4 held at the dataset means (policy_maps/towel_smolvla_17d.json; = park_old torso).
 #
+# Safety guard (--safety_config, lerobot_async_inference/safety_guard.py, safety_configs/towel_desk.json): every command
+# passes through it before it is sent (500 Hz): fingertip/TCP/flange height floors above the desk, gripper tilt <= 40 deg,
+# fingertip speed <= 0.03 m/s within 5 cm of the desk (0.25 m/s elsewhere), joint speed <= 1 rad/s, no downward motion
+# while |F| > 15 N. Safety stop (wrist |F| > 25 N near the desk / 12 N higher up, torque > 2 Nm, fingertips 1 cm below
+# the desk, stale state, EMO): hold, lift the near-desk arms 3 cm at 1 cm/s, hold until Ctrl+C. Grippers are not opened.
+# FT is tared at the ready pose right after connect. Log: logs/safety/<run id>.json.
+#
 # On connect the robot moves in a straight joint-space line (ready_min_time s) to park_old + head -51.566.
 # Best: move to park_old beforehand (tools/move_joints.py), so only the head moves here. From the current
 # high park the wrists also rotate 83.5 deg (DRY pre-check 2026-12-03: desk clearance >= 0.060 m, self >= 0.164 m).
@@ -41,6 +48,7 @@ ROBOT_ADDRESS="${ROBOT_ADDRESS:-192.168.30.1:50051}"   # wired link (this PC 192
 SERVER_ADDRESS="${SERVER_ADDRESS:-192.168.1.24:8080}"   # DGX Spark running rby1-policy-server
 CHECKPOINT="${CHECKPOINT:-/home/cai/rby1_smolVLA_towl_261201/B_vlm_expert_update40000/pretrained_model_17d}"  # path on the server
 FEATURE_MAP="${SCRIPT_DIR}/policy_maps/towel_smolvla_17d.json"
+SAFETY_CONFIG="${SCRIPT_DIR}/safety_configs/towel_desk.json"
 TASK="Fold the towel."
 EXPECTED_BRANCH="upgrade/lerobot-0.7-v1.1"
 
@@ -67,6 +75,7 @@ preflight() {
     echo "Error: branch is '${branch:-unknown}', expected '$EXPECTED_BRANCH'." >&2; exit 1
   fi
   [ -f "$FEATURE_MAP" ] || { echo "Error: feature map not found: $FEATURE_MAP" >&2; exit 1; }
+  [ -f "$SAFETY_CONFIG" ] || { echo "Error: safety config not found: $SAFETY_CONFIG" >&2; exit 1; }
   echo "env lerobot, branch $branch"
 
   echo "== 2/6 policy server $SERVER_ADDRESS"
@@ -123,6 +132,7 @@ EOF
   echo "  robot $ROBOT_ADDRESS, server $SERVER_ADDRESS, task \"$TASK\""
   echo "  on connect: straight move to park_old + head -51.566 deg in ${READY_MIN_TIME} s, then the policy"
   echo "  commands both arms, both grippers and torso_5 (position control, joint impedance off)"
+  echo "  safety guard ON ($SAFETY_CONFIG): stop = hold, lift near-desk arms 3 cm, hold until Ctrl+C"
 
   echo "== 6/6 E-stop"
   read -r -p "지금 로봇 옆에서 E-stop을 잡고 계신가요? 진행하려면 y 입력 [y/N]: " ans
@@ -189,6 +199,7 @@ exec lerobot-robot-client \
   --image_resize_scale=1.0 \
   --jpeg_compression=true \
   --policy_feature_map="${FEATURE_MAP}" \
+  --safety_config="${SAFETY_CONFIG}" \
   --policy_type=smolvla \
   --pretrained_name_or_path="${CHECKPOINT}" \
   --policy_device=cuda \

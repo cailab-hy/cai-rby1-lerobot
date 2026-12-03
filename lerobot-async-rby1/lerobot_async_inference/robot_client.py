@@ -129,6 +129,7 @@ from .helpers import (
     visualize_action_queue_size,
 )
 from .camera_preprocess import apply_camera_preprocess, validate_camera_preprocess_keys
+from .safety_guard import SafetyGuard
 from .image_transport import JPEG_QUALITY, encode_observation_images
 from .trajectory import GripperPostprocessor, JerkLimitedTrajectory
 from .feature_map import PolicyFeatureMap
@@ -263,6 +264,7 @@ class RobotClient:
                 list(self._feature_map.action_names),
                 self._feature_map.fixed_actions,
             )
+        self._safety: SafetyGuard | None = None
         self.robot.connect()
         if self._feature_map is not None:
             try:
@@ -270,6 +272,19 @@ class RobotClient:
             except BaseException:
                 self.robot.disconnect()
                 raise
+        if config.safety_config:
+            # Own robot connection + 100 Hz state stream; FT tare now, with the robot at rest at the ready pose.
+            try:
+                model = str(getattr(self.robot, "_resolved_model", None) or config.robot.model)
+                self._safety = SafetyGuard.connect(config.safety_config, config.robot.address, "a" if model == "auto" else model)
+                self._safety.arm()
+            except BaseException:
+                if self._safety is not None:
+                    self._safety.close()
+                self.robot.disconnect()
+                raise
+        else:
+            self.logger.warning("No --safety_config: policy actions are sent to the robot WITHOUT the safety guard")
         self.camera_keys = tuple(self.robot.cameras.keys())
         if config.camera_preprocess:
             try:
@@ -521,6 +536,21 @@ class RobotClient:
         final_action_writer = getattr(self, "_final_action_writer", None)
         if final_action_writer is not None:
             final_action_writer.close()
+
+        safety = getattr(self, "_safety", None)
+        if safety is not None:
+            try:
+                log_dir = Path("logs/safety")
+                log_dir.mkdir(parents=True, exist_ok=True)
+                summary = {"limited_ticks": safety.limited, "ticks": safety.ticks, "events": safety.events,
+                           "trip": None if safety.trip is None else {"reason": safety.trip["reason"],
+                                                                      "lift_sides": safety.trip["lift_sides"],
+                                                                      "aborted_lift": safety.trip["aborted_lift"]}}
+                (log_dir / f"{LOG_RUN_ID}.json").write_text(json.dumps(summary, indent=1, default=str))
+                self.logger.info("Safety summary: %s (logs/safety/%s.json)", safety.limited, LOG_RUN_ID)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.error("Safety summary not written: %s", exc)
+            safety.close()
 
         self.robot.disconnect()
         self.logger.debug("Robot disconnected")
@@ -1022,6 +1052,12 @@ class RobotClient:
         if self._trajectory is None:
             raise RuntimeError("trajectory post-processing is disabled")
         now = time.monotonic() if now_monotonic is None else now_monotonic
+        if self._safety is not None and self._safety.tripped and self._last_sent_action is not None:
+            # Safety stop: hold / lift / hold from the guard, policy actions ignored.
+            stop_action = self._safety.filter(self._last_sent_action, now)
+            performed = self.robot.send_action(stop_action)
+            self._last_sent_action = dict(stop_action)
+            return performed
         waypoint, _ = self._pop_due_waypoint(now)
         if waypoint is not None:
             self._trajectory_target = waypoint
@@ -1067,6 +1103,8 @@ class RobotClient:
             for index, name in enumerate(gripper.joint_names):
                 limited_action[name] = float(gripper.position[index])
 
+        if self._safety is not None:
+            limited_action = self._safety.filter(limited_action, now)
         actual_send_wall = time.time()
         performed = self.robot.send_action(limited_action)
         self._last_sent_action = dict(limited_action)

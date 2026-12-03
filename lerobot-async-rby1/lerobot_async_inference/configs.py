@@ -15,6 +15,7 @@
 import math
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 import torch
 
@@ -301,6 +302,14 @@ class RobotClientConfig:
         default_factory=dict,
         metadata={"help": "Per-camera preset applied on the client before sending (see camera_preprocess.py)"},
     )
+    # Safety guard (safety_guard.py): JSON with the desk planes and thresholds. Every
+    # command passes through it before send_action (height floors, tilt, speed caps,
+    # wrist-FT two-level stop with lift and hold). Requires trajectory_postprocess.
+    # Empty = no guard (a warning is logged).
+    safety_config: str = field(
+        default="",
+        metadata={"help": "Safety guard JSON (desk planes, force/height/speed limits); empty = no guard"},
+    )
     zmq_timeout_ms: int = field(
         default=DEFAULT_ZMQ_TIMEOUT_MS,
         metadata={"help": "ZMQ send/recv timeout in milliseconds for the GR00T backend"},
@@ -444,6 +453,18 @@ class RobotClientConfig:
         if self.camera_preprocess and self.backend != "grpc":
             raise ValueError("camera_preprocess is supported only by the gRPC backend")
 
+        if self.safety_config:
+            from .safety_guard import SafetyConfig
+
+            if not Path(self.safety_config).is_file():
+                raise ValueError(f"safety_config file not found: {self.safety_config}")
+            SafetyConfig.load(self.safety_config)
+            if not self.trajectory_postprocess.enabled:
+                raise ValueError(
+                    "safety_config needs --trajectory_postprocess.enabled=true (the guard must run every control "
+                    "tick, also while it holds or lifts after a safety stop)"
+                )
+
         normalized_crop_params = {}
         for key, value in self.image_crop_params.items():
             if len(value) != 4:
@@ -487,6 +508,7 @@ class RobotClientConfig:
             "camera_image_save_every_n": self.camera_image_save_every_n,
             "image_crop_params": self.image_crop_params,
             "camera_preprocess": self.camera_preprocess,
+            "safety_config": self.safety_config,
             "zmq_timeout_ms": self.zmq_timeout_ms,
             "front_camera_key": self.front_camera_key,
             "left_wrist_camera_key": self.left_wrist_camera_key,
